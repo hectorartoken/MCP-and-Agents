@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
 LOGS_DIR = PROJECT_ROOT / "logs"
 RUNS_DIR = LOGS_DIR / "runs"
 
-LOGS_DIR.mkdir(exist_ok=True)
-RUNS_DIR.mkdir(exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+RUNS_DIR.mkdir(parents=True, exist_ok=True)
 
 SUMMARY_LOG_PATH = LOGS_DIR / "agent_runs.jsonl"
 
@@ -19,15 +21,30 @@ SUMMARY_LOG_PATH = LOGS_DIR / "agent_runs.jsonl"
 def now_iso() -> str:
     """
     Devuelve fecha y hora actual en formato ISO.
+    Esta fecha se guarda dentro del JSON, no como nombre de archivo.
     """
     return datetime.now(timezone.utc).isoformat()
+
+
+def sanitize_filename(value: str) -> str:
+    """
+    Limpia un texto para que pueda usarse como nombre de archivo en Windows.
+    """
+    value = re.sub(r'[<>:"/\\|?*]', "_", value)
+    value = value.strip()
+
+    if not value:
+        return "run"
+
+    return value
 
 
 def save_run_detail(request_id: str, data: dict[str, Any]) -> Path:
     """
     Guarda un archivo JSON completo para una petición individual.
     """
-    path = RUNS_DIR / f"{request_id}.json"
+    safe_request_id = sanitize_filename(request_id)
+    path = RUNS_DIR / f"{safe_request_id}.json"
 
     path.write_text(
         json.dumps(data, indent=2, ensure_ascii=False),
@@ -42,16 +59,20 @@ def append_summary_log(data: dict[str, Any]) -> None:
     Agrega una línea JSON al archivo general de logs.
     Cada línea representa una petición.
     """
-    with SUMMARY_LOG_PATH.open("a", encoding="utf-8") as file:
+    if LOGS_DIR.exists() and not LOGS_DIR.is_dir():
+        raise RuntimeError(
+            f"La ruta {LOGS_DIR} existe, pero no es una carpeta."
+        )
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+    with open(SUMMARY_LOG_PATH, "a", encoding="utf-8", newline="\n") as file:
         file.write(json.dumps(data, ensure_ascii=False) + "\n")
 
 
 def extract_usage(usage: Any) -> dict[str, Any]:
     """
     Extrae tokens de forma segura desde response.usage.
-
-    OpenAI puede devolver usage como objeto Pydantic o como dict,
-    por eso lo convertimos de forma robusta.
     """
     if usage is None:
         return {
