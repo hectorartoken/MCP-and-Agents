@@ -117,19 +117,22 @@ Reglas:
 - Nunca inventes un image_id.
 - Utiliza la imagen proporcionada.
 - Si no existe una imagen y una herramienta la requiere,
-  selecciona responder_sin_herramienta.
+- selecciona responder_sin_herramienta.
 """
 
 
-def choose_action(llm: LLMClient, user_input: str) -> tuple[AgentAction, dict[str, Any]]:
-    """
-    Pide al LLM que seleccione una acción y devuelve:
-    1. La acción validada.
-    2. Metadatos de la llamada al LLM.
-    """
+def choose_action(
+    llm: LLMClient,
+    user_input: str,
+    current_image_id: str = "",
+) -> tuple[AgentAction, dict[str, Any]]:
 
     system_prompt = load_prompt("react_system_prompt.txt")
-    user_prompt = build_action_prompt(user_input)
+
+    user_prompt = build_action_prompt(
+        user_input=user_input,
+        current_image_id=current_image_id,
+    )
 
     llm_result = llm.generate_json(
         system_prompt=system_prompt,
@@ -139,6 +142,7 @@ def choose_action(llm: LLMClient, user_input: str) -> tuple[AgentAction, dict[st
     )
 
     raw_action = json.loads(llm_result.output)
+
     action = AgentAction.model_validate(raw_action)
 
     metadata = {
@@ -153,53 +157,41 @@ def choose_action(llm: LLMClient, user_input: str) -> tuple[AgentAction, dict[st
 
 def validate_tool_arguments(action: AgentAction) -> AgentAction:
     """
-    Valida la acción antes de ejecutar una herramienta.
-    """
+    Valida una acción antes de ejecutar una herramienta de imagen.
 
-    if action.tool_name == "listar_archivos":
-        return AgentAction(
-            tool_name="listar_archivos",
-            filename="",
-            content="",
-            reason_summary=action.reason_summary,
-        )
+    El agente solo trabaja con identificadores de imágenes
+    dentro de uploads/.
+    """
 
     if action.tool_name == "responder_sin_herramienta":
         return AgentAction(
             tool_name="responder_sin_herramienta",
-            filename="",
-            content="",
+            image_id="",
             reason_summary=action.reason_summary,
         )
 
-    filename = action.filename.strip()
+    image_id = action.image_id.strip()
 
-    if filename == "":
+    if image_id == "":
         return AgentAction(
             tool_name="responder_sin_herramienta",
-            filename="",
-            content="",
-            reason_summary="Falta el nombre del archivo.",
+            image_id="",
+            reason_summary=(
+                "La herramienta requiere una imagen, "
+                "pero no se proporcionó un image_id."
+            ),
         )
 
-    if filename.startswith("/") or filename.startswith("\\") or ".." in filename:
+    # El image_id debe ser solo un identificador,
+    # no una ruta de archivos.
+    if "/" in image_id or "\\" in image_id or ".." in image_id:
         return AgentAction(
             tool_name="responder_sin_herramienta",
-            filename="",
-            content="",
-            reason_summary="La ruta solicitada no es segura.",
+            image_id="",
+            reason_summary=(
+                "El image_id proporcionado no es válido."
+            ),
         )
-
-    if action.tool_name in {"crear_archivo", "editar_archivo"}:
-        content = action.content
-
-        if content.strip() == "":
-            return AgentAction(
-                tool_name="responder_sin_herramienta",
-                filename="",
-                content="",
-                reason_summary="Falta el contenido para crear o editar el archivo.",
-            )
 
     return action
 
@@ -219,7 +211,7 @@ def execute_action(action: AgentAction) -> dict[str, Any]:
     return {
         "status": "no_tool_used",
         "tool": "responder_sin_herramienta",
-        "message": "No se ejecutó una herramienta de imagen.",
+        "message": action.reason_summary,
     }
 
 def build_final_prompt(
@@ -244,50 +236,23 @@ Observación obtenida desde la herramienta:
 Redacta una respuesta final para el usuario.
 """
 
-def extract_filename_from_text(user_input: str) -> str:
+def extract_image_id_from_text(user_input: str) -> str:
     """
-    Extrae un nombre de archivo simple desde la instrucción del usuario.
+    Busca un nombre de imagen escrito directamente en la petición.
 
-    Soporta extensiones básicas para el prototipo:
-    .txt, .md, .json, .csv
+    Ejemplos:
+    - Analiza muestra.png
+    - Dame las dimensiones de microscopio_01.jpg
     """
 
-    pattern = r"([A-Za-z0-9_\-]+\.(?:txt|md|json|csv))"
+    pattern = r"(?i)\b([\w.-]+\.(?:jpg|jpeg|png|bmp|tif|tiff))\b"
+
     match = re.search(pattern, user_input)
 
     if match:
         return match.group(1)
 
     return ""
-
-
-def extract_content_from_text(user_input: str) -> str:
-    """
-    Extrae contenido usando marcadores simples.
-
-    Ejemplos:
-    - Crea archivo notas.txt con contenido: Hola mundo
-    - Edita prueba.txt con texto: Nuevo contenido
-    """
-
-    markers = [
-        "con contenido:",
-        "contenido:",
-        "con texto:",
-        "texto:",
-    ]
-
-    lower_input = user_input.lower()
-
-    for marker in markers:
-        index = lower_input.find(marker)
-
-        if index != -1:
-            start = index + len(marker)
-            return user_input[start:].strip()
-
-    return ""
-
 
 def is_potentially_dangerous_request(user_input: str) -> bool:
     """
@@ -312,16 +277,15 @@ def is_potentially_dangerous_request(user_input: str) -> bool:
     return any(pattern in text for pattern in dangerous_patterns)
 
 
-def try_python_router(user_input: str) -> tuple[AgentAction | None, str]:
+def try_python_router(
+    user_input: str,
+    current_image_id: str = "",
+) -> tuple[AgentAction | None, str]:
     """
-    Intenta resolver la instrucción usando reglas simples de Python.
+    Router híbrido para herramientas de imagen.
 
-    Si la instrucción es clara, devuelve una AgentAction.
-    Si no es clara, devuelve None para que el LLM decida.
-
-    Retorna:
-    - action o None
-    - routing_strategy
+    Python atiende solicitudes claras.
+    El LLM se utiliza cuando la intención es ambigua.
     """
 
     text = user_input.lower().strip()
@@ -329,90 +293,102 @@ def try_python_router(user_input: str) -> tuple[AgentAction | None, str]:
     if text == "":
         return None, "llm_fallback_empty_input"
 
-    if is_potentially_dangerous_request(user_input):
-        return AgentAction(
-            tool_name="responder_sin_herramienta",
-            filename="",
-            content="",
-            reason_summary="La instrucción contiene una ruta potencialmente insegura.",
-        ), "python_router_security_block"
+    # Primero intenta encontrar una imagen nombrada
+    # explícitamente por el usuario.
+    explicit_image_id = extract_image_id_from_text(user_input)
 
-    filename = extract_filename_from_text(user_input)
-    content = extract_content_from_text(user_input)
+    # Si el usuario no escribió un nombre,
+    # utiliza la imagen actualmente cargada.
+    image_id = explicit_image_id or current_image_id.strip()
 
-    # Caso 1: listar archivos
-    list_keywords = [
-        "lista",
-        "listar",
-        "muestra los archivos",
-        "ver archivos",
-        "qué archivos",
-        "que archivos",
+    # -------------------------------------------------
+    # INSPECCIÓN / METADATOS
+    # -------------------------------------------------
+
+    inspection_keywords = [
+        "dimensiones",
+        "dimension",
+        "resolución",
+        "resolucion",
+        "tamaño",
+        "tamano",
+        "formato",
+        "metadatos",
+        "ancho",
+        "alto",
+        "modo",
+        "hash",
+        "sha256",
+        "inspecciona",
+        "inspeccionar",
     ]
 
-    if any(keyword in text for keyword in list_keywords):
+    if any(keyword in text for keyword in inspection_keywords):
+
+        if image_id == "":
+            return AgentAction(
+                tool_name="responder_sin_herramienta",
+                image_id="",
+                reason_summary=(
+                    "La solicitud requiere inspeccionar una imagen, "
+                    "pero no hay ninguna imagen disponible."
+                ),
+            ), "python_router_missing_image"
+
         return AgentAction(
-            tool_name="listar_archivos",
-            filename="",
-            content="",
-            reason_summary="Python detectó una solicitud clara para listar archivos.",
+            tool_name="inspeccionar_imagen",
+            image_id=image_id,
+            reason_summary=(
+                "Python detectó una solicitud clara "
+                "de inspección de imagen."
+            ),
         ), "python_router_clear_task"
 
-    # Caso 2: leer archivo
-    read_keywords = [
-        "lee",
-        "leer",
-        "abre",
-        "muestra el archivo",
-        "muestra el contenido",
-        "contenido de",
+    # -------------------------------------------------
+    # ANÁLISIS ESTADÍSTICO
+    # -------------------------------------------------
+
+    analysis_keywords = [
+        "analiza",
+        "analizar",
+        "análisis",
+        "analisis",
+        "brillo",
+        "intensidad",
+        "rgb",
+        "canales",
+        "canal rojo",
+        "canal verde",
+        "canal azul",
+        "estadísticas",
+        "estadisticas",
     ]
 
-    if any(keyword in text for keyword in read_keywords) and filename:
+    if any(keyword in text for keyword in analysis_keywords):
+
+        if image_id == "":
+            return AgentAction(
+                tool_name="responder_sin_herramienta",
+                image_id="",
+                reason_summary=(
+                    "La solicitud requiere analizar una imagen, "
+                    "pero no hay ninguna imagen disponible."
+                ),
+            ), "python_router_missing_image"
+
         return AgentAction(
-            tool_name="leer_archivo",
-            filename=filename,
-            content="",
-            reason_summary="Python detectó una solicitud clara para leer un archivo.",
+            tool_name="analizar_imagen",
+            image_id=image_id,
+            reason_summary=(
+                "Python detectó una solicitud clara "
+                "de análisis estadístico de imagen."
+            ),
         ), "python_router_clear_task"
 
-    # Caso 3: crear archivo
-    create_keywords = [
-        "crea",
-        "crear",
-        "genera",
-        "nuevo archivo",
-    ]
+    # -------------------------------------------------
+    # CONSULTAS CONCEPTUALES
+    # -------------------------------------------------
 
-    if any(keyword in text for keyword in create_keywords) and filename and content:
-        return AgentAction(
-            tool_name="crear_archivo",
-            filename=filename,
-            content=content,
-            reason_summary="Python detectó una solicitud clara para crear un archivo.",
-        ), "python_router_clear_task"
-
-    # Caso 4: editar archivo
-    edit_keywords = [
-        "edita",
-        "editar",
-        "modifica",
-        "modificar",
-        "actualiza",
-        "actualizar",
-        "reemplaza",
-        "cambia",
-    ]
-
-    if any(keyword in text for keyword in edit_keywords) and filename and content:
-        return AgentAction(
-            tool_name="editar_archivo",
-            filename=filename,
-            content=content,
-            reason_summary="Python detectó una solicitud clara para editar un archivo.",
-        ), "python_router_clear_task"
-
-    # Caso 5: solicitud conceptual clara
     conceptual_keywords = [
         "qué es",
         "que es",
@@ -427,11 +403,14 @@ def try_python_router(user_input: str) -> tuple[AgentAction | None, str]:
     if any(keyword in text for keyword in conceptual_keywords):
         return AgentAction(
             tool_name="responder_sin_herramienta",
-            filename="",
-            content="",
-            reason_summary="Python detectó una solicitud conceptual que no requiere herramientas.",
+            image_id="",
+            reason_summary=(
+                "Python detectó una consulta conceptual "
+                "que no requiere herramientas."
+            ),
         ), "python_router_conceptual_task"
 
+    # Python no tiene suficiente certeza.
     return None, "llm_fallback_ambiguous_task"
 
 
@@ -439,55 +418,52 @@ def build_python_final_answer(
     action: AgentAction,
     observation: dict[str, Any],
 ) -> str:
-    """
-    Genera una respuesta final sin llamar al LLM.
-
-    Se usa cuando Python pudo resolver una tarea clara.
-    """
 
     status = observation.get("status")
 
     if status == "success":
-        if action.tool_name == "listar_archivos":
-            files = observation.get("files", [])
 
-            if not files:
-                return "La carpeta workspace no contiene archivos."
-
-            files_text = "\n".join(f"- {file}" for file in files)
+        if action.tool_name == "inspeccionar_imagen":
 
             return (
-                "Estos son los archivos disponibles dentro de workspace:\n"
-                f"{files_text}"
+                f"Imagen: {observation.get('image_id')}\n"
+                f"Dimensiones: "
+                f"{observation.get('width')} x "
+                f"{observation.get('height')} píxeles\n"
+                f"Formato: {observation.get('format')}\n"
+                f"Modo: {observation.get('mode')}\n"
+                f"Tamaño: "
+                f"{observation.get('file_size_bytes')} bytes\n"
+                f"SHA-256: {observation.get('sha256')}"
             )
 
-        if action.tool_name == "leer_archivo":
-            filename = observation.get("filename", action.filename)
-            content = observation.get("content", "")
+        if action.tool_name == "analizar_imagen":
+
+            brightness = observation.get("brightness", {})
+            channels = observation.get("channels", {})
 
             return (
-                f"Contenido del archivo {filename}:\n\n"
-                f"{content}"
+                f"Análisis de {observation.get('image_id')}:\n\n"
+                f"Brillo promedio: "
+                f"{brightness.get('mean')}\n"
+                f"Desviación de brillo: "
+                f"{brightness.get('std')}\n\n"
+                f"Promedio RGB:\n"
+                f"- Rojo: {channels.get('red_mean')}\n"
+                f"- Verde: {channels.get('green_mean')}\n"
+                f"- Azul: {channels.get('blue_mean')}"
             )
 
-        if action.tool_name in {"crear_archivo", "editar_archivo"}:
-            return observation.get(
-                "message",
-                "La operación se completó correctamente.",
-            )
-
-    if observation.get("tool") == "responder_sin_herramienta":
-        return observation.get(
-            "message",
-            "No se ejecutó ninguna herramienta.",
-        )
+    if action.tool_name == "responder_sin_herramienta":
+        return action.reason_summary
 
     return (
         "No se pudo completar la solicitud.\n\n"
-        f"Detalle: {observation.get('message', 'Error no especificado.')}"
+        f"Detalle: "
+        f"{observation.get('message', 'Error no especificado.')}"
     )
 
-def run_agent(user_input: str) -> dict[str, Any]:
+def run_agent(user_input: str, current_image_id: str = "",) -> dict[str, Any]:
     """
     Ejecuta un agente ReAct híbrido.
 
@@ -521,7 +497,7 @@ def run_agent(user_input: str) -> dict[str, Any]:
     validation_message = ""
 
     routing_start = time.perf_counter()
-    routed_action, routing_strategy = try_python_router(user_input)
+    routed_action, routing_strategy = try_python_router(user_input=user_input,current_image_id=current_image_id,)
     routing_time_ms = round((time.perf_counter() - routing_start) * 1000, 3)
 
     llm_calls = 0
@@ -610,7 +586,7 @@ Redacta una respuesta clara, breve y útil para el usuario.
     # ------------------------------------------------------------
     else:
         try:
-            action, action_metadata = choose_action(llm, user_input)
+            action, action_metadata = choose_action(llm=llm,user_input=user_input,current_image_id=current_image_id,)
             llm_calls += 1
 
             original_action = action.model_dump()
@@ -628,8 +604,7 @@ Redacta una respuesta clara, breve y útil para el usuario.
         except ValidationError as error:
             action = AgentAction(
                 tool_name="responder_sin_herramienta",
-                filename="",
-                content="",
+                image_id="",
                 reason_summary="La salida del LLM no cumplió el esquema esperado.",
             )
 
@@ -647,8 +622,7 @@ Redacta una respuesta clara, breve y útil para el usuario.
         except Exception as error:
             action = AgentAction(
                 tool_name="responder_sin_herramienta",
-                filename="",
-                content="",
+                image_id="",
                 reason_summary="No fue posible seleccionar una acción usando el LLM.",
             )
 
@@ -755,14 +729,13 @@ Redacta una respuesta clara, breve y útil para el usuario.
         "user_input": user_input,
         "routing": {
             "strategy": routing_strategy,
-            "routing_time_ms": routing_time_ms,
+            "routing_time_ms": routing_time_ms,  
             "llm_calls": llm_calls,
         },
         "react_trace": {
             "reason": {
                 "selected_tool": action.tool_name,
-                "filename": action.filename,
-                "content_length": len(action.content),
+                "image_id": action.image_id,
                 "reason_summary": action.reason_summary,
                 "llm_metadata": action_metadata,
             },
@@ -800,6 +773,7 @@ Redacta una respuesta clara, breve y útil para el usuario.
     detail_path = save_run_detail(request_id, run_detail)
 
     summary_log = {
+        "image_id": action.image_id,
         "request_id": request_id,
         "timestamp": started_at,
         "user_input": user_input,
@@ -836,24 +810,27 @@ Redacta una respuesta clara, breve y útil para el usuario.
 
 def main() -> None:
     print("=== Agente ReAct con LLM ===")
-    print("Ejemplos:")
-    print("- Lista los archivos")
-    print("- Lee el archivo ejemplo.txt")
-    print("- Crea archivo notas.txt con contenido: Hola desde el agente con LLM")
-    print("- Edita archivo notas.txt con contenido: Texto actualizado")
-    print("- Explícame qué es MCP")
-    print()
-    print("Escribe 'salir' para terminar.")
-    print()
+    current_image_id = ""
 
     while True:
         user_input = input("Usuario: ").strip()
+
+        if user_input.lower().startswith("/imagen "):
+            current_image_id = user_input[8:].strip()
+
+            print(
+            f"Imagen actual: {current_image_id}"
+            )
+            continue
 
         if user_input.lower() in {"salir", "exit", "quit"}:
             print("Agente finalizado.")
             break
 
-        result = run_agent(user_input)
+        result = run_agent(
+            user_input=user_input,
+            current_image_id=current_image_id,
+        )
 
         print("\n=== Traza ReAct resumida ===")
         print(json.dumps(

@@ -61,7 +61,7 @@ def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
 
     try:
         image_path = get_safe_image_path(image_id)
-        image_hash = calculate_sha256(image_path)
+
         if not image_path.exists():
             return {
                 "status": "error",
@@ -70,6 +70,8 @@ def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
                 "message": "La imagen no existe.",
                 "image_id": image_id,
             }
+
+        image_hash = calculate_sha256(image_path)
 
         file_size = image_path.stat().st_size
 
