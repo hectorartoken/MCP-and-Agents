@@ -10,11 +10,9 @@ import uuid
 
 from pydantic import BaseModel, Field, ValidationError
 
-from app.file_tools import (
-    crear_archivo,
-    editar_archivo,
-    leer_archivo,
-    listar_archivos,
+from app.tools.image_tools import (
+    analizar_imagen,
+    inspeccionar_imagen,
 )
 from app.agent_logger import append_summary_log, now_iso, save_run_detail
 from app.llm_client import LLMClient
@@ -25,10 +23,8 @@ PROMPTS_DIR = PROJECT_ROOT / "prompts"
 
 
 AllowedToolName = Literal[
-    "listar_archivos",
-    "leer_archivo",
-    "crear_archivo",
-    "editar_archivo",
+    "inspeccionar_imagen",
+    "analizar_imagen",
     "responder_sin_herramienta",
 ]
 
@@ -42,8 +38,7 @@ class AgentAction(BaseModel):
     """
 
     tool_name: AllowedToolName
-    filename: str = ""
-    content: str = ""
+    image_id: str = ""
     reason_summary: str
 
 
@@ -53,36 +48,34 @@ ACTION_SCHEMA: dict[str, Any] = {
         "tool_name": {
             "type": "string",
             "enum": [
-                "listar_archivos",
-                "leer_archivo",
-                "crear_archivo",
-                "editar_archivo",
+                "inspeccionar_imagen",
+                "analizar_imagen",
                 "responder_sin_herramienta",
             ],
-            "description": "Herramienta que debe usar el agente.",
         },
-        "filename": {
+        "image_id": {
             "type": "string",
-            "description": "Nombre del archivo dentro de workspace. Usar cadena vacía si no aplica.",
-        },
-        "content": {
-            "type": "string",
-            "description": "Contenido para crear o editar archivos. Usar cadena vacía si no aplica.",
+            "description": (
+                "Identificador de la imagen dentro de uploads/. "
+                "Cadena vacía si no aplica."
+            ),
         },
         "reason_summary": {
             "type": "string",
-            "description": "Justificación breve de la acción elegida.",
+            "description": (
+                "Justificación breve de la herramienta seleccionada."
+            ),
         },
     },
+
     "required": [
         "tool_name",
-        "filename",
-        "content",
+        "image_id",
         "reason_summary",
     ],
+
     "additionalProperties": False,
 }
-
 
 def load_prompt(filename: str) -> str:
     path = PROMPTS_DIR / filename
@@ -93,46 +86,38 @@ def load_prompt(filename: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def build_action_prompt(user_input: str) -> str:
-    """
-    Construye el prompt que pide al LLM seleccionar una acción.
-    """
+def build_action_prompt(
+    user_input: str,
+    current_image_id: str = "",
+) -> str:
 
     return f"""
 Solicitud del usuario:
 {user_input}
 
-Debes seleccionar exactamente una acción.
+Imagen disponible:
+{current_image_id}
 
 Herramientas disponibles:
 
-1. listar_archivos
-   Uso: cuando el usuario quiere ver qué archivos existen en workspace.
-   Argumentos: {{}}
+inspeccionar_imagen
+- Obtiene dimensiones, formato, tamaño y metadatos.
+- Requiere image_id.
 
-2. leer_archivo
-   Uso: cuando el usuario quiere leer el contenido de un archivo.
-   Argumentos: {{"filename": "nombre_del_archivo.txt"}}
+analizar_imagen
+- Calcula estadísticas básicas de brillo y canales RGB.
+- Requiere image_id.
 
-3. crear_archivo
-   Uso: cuando el usuario quiere crear un archivo nuevo.
-   Argumentos: {{"filename": "nombre_del_archivo.txt", "content": "contenido"}}
+responder_sin_herramienta
+- Utilizar cuando la solicitud no requiera analizar una imagen.
 
-4. editar_archivo
-   Uso: cuando el usuario quiere reemplazar el contenido de un archivo existente.
-   Argumentos: {{"filename": "nombre_del_archivo.txt", "content": "contenido"}}
-
-5. responder_sin_herramienta
-   Uso: cuando la solicitud es conceptual o no requiere modificar/leer archivos.
-   Argumentos: {{}}
+Selecciona exactamente una herramienta.
 
 Reglas:
-- No uses rutas absolutas.
-- No uses ../
-- Solo trabaja con archivos dentro de workspace.
-- Si falta el nombre del archivo, usa responder_sin_herramienta.
-- Si falta el contenido para crear o editar, usa responder_sin_herramienta.
-- Devuelve solo la acción estructurada.
+- Nunca inventes un image_id.
+- Utiliza la imagen proporcionada.
+- Si no existe una imagen y una herramienta la requiere,
+  selecciona responder_sin_herramienta.
 """
 
 
@@ -220,32 +205,21 @@ def validate_tool_arguments(action: AgentAction) -> AgentAction:
 
 
 def execute_action(action: AgentAction) -> dict[str, Any]:
-    """
-    Ejecuta la herramienta seleccionada.
-    """
 
-    if action.tool_name == "listar_archivos":
-        return listar_archivos()
-
-    if action.tool_name == "leer_archivo":
-        return leer_archivo(filename=action.filename)
-
-    if action.tool_name == "crear_archivo":
-        return crear_archivo(
-            filename=action.filename,
-            content=action.content,
+    if action.tool_name == "inspeccionar_imagen":
+        return inspeccionar_imagen(
+            image_id=action.image_id
         )
 
-    if action.tool_name == "editar_archivo":
-        return editar_archivo(
-            filename=action.filename,
-            content=action.content,
+    if action.tool_name == "analizar_imagen":
+        return analizar_imagen(
+            image_id=action.image_id
         )
 
     return {
         "status": "no_tool_used",
         "tool": "responder_sin_herramienta",
-        "message": "No se ejecutó ninguna herramienta.",
+        "message": "No se ejecutó una herramienta de imagen.",
     }
 
 def build_final_prompt(

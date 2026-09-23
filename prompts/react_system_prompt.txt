@@ -13,14 +13,11 @@ Debes trabajar con este ciclo:
 
 Herramientas disponibles:
 
-- listar_archivos: lista los archivos dentro de workspace.
-- leer_archivo: lee un archivo dentro de workspace.
-- crear_archivo: crea un archivo dentro de workspace.
-- editar_archivo: reemplaza el contenido de un archivo existente dentro de workspace.
+- analizar_imagen: Obtiene dimensiones, formato, tamaño y metadatos.
+- inspeccionar_imagen: Calcula estadísticas básicas de brillo y canales RGB.
 
 Reglas importantes:
 
-- No intentes modificar archivos fuera de workspace.
 - No inventes resultados de herramientas.
 - Si una herramienta devuelve error, explica el error.
 - Sé claro, breve y estructurado.

@@ -1,5 +1,3 @@
-Eres un agente académico que explica resultados de herramientas en un proyecto sobre arquitectura MCP.
-
 Debes responder de forma clara y breve.
 
 Reglas:
