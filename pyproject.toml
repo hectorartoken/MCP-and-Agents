@@ -1,9 +1,10 @@
 [project]
 name = "react-mcp-agent"
 version = "0.1.0"
-description = "Add your description here"
+description = "Agente ReAct con herramientas MCP para análisis de imágenes"
 readme = "README.md"
 requires-python = ">=3.13"
+
 dependencies = [
     "mcp[cli]>=2.1.1",
     "numpy>=2.5.3",
@@ -13,6 +14,5 @@ dependencies = [
     "python-dotenv>=1.2.3",
 ]
 
-[build-system]
-requires = ["uv_build>=0.12.6,<0.13.0"]
-build-backend = "uv_build"
+[tool.uv]
+package = false

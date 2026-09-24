@@ -487,8 +487,6 @@ def run_agent(user_input: str, current_image_id: str = "",) -> dict[str, Any]:
     started_at = now_iso()
     total_start = time.perf_counter()
 
-    llm = LLMClient()
-
     action_metadata: dict[str, Any] = {}
     final_answer_metadata: dict[str, Any] = {}
 
@@ -518,6 +516,31 @@ def run_agent(user_input: str, current_image_id: str = "",) -> dict[str, Any]:
         )
         final_answer_time_ms = round((time.perf_counter() - final_start) * 1000, 3)
 
+    elif (
+        routed_action is not None
+        and routing_strategy == "python_router_missing_image"
+    ):
+        action = routed_action
+
+        observation = {
+            "status": "no_tool_used",
+            "tool": "responder_sin_herramienta",
+            "message": action.reason_summary,
+        }
+
+        tool_execution_time_ms = 0.0
+
+        final_start = time.perf_counter()
+
+        final_answer = build_python_final_answer(
+            action=action,
+            observation=observation,
+        )
+
+        final_answer_time_ms = round(
+            (time.perf_counter() - final_start) * 1000,
+            3,
+        )
     # ------------------------------------------------------------
     # RUTA 2: Python detectó una solicitud conceptual
     # ------------------------------------------------------------
@@ -534,15 +557,16 @@ def run_agent(user_input: str, current_image_id: str = "",) -> dict[str, Any]:
 
         final_system_prompt = load_prompt("final_answer_prompt.txt")
         final_user_prompt = f"""
-Solicitud original del usuario:
-{user_input}
+            Solicitud original del usuario:
+            {user_input}
 
-No se ejecutó ninguna herramienta porque la solicitud es conceptual.
+            No se ejecutó ninguna herramienta porque la solicitud es conceptual.
 
-Redacta una respuesta clara, breve y útil para el usuario.
-"""
+            Redacta una respuesta clara, breve y útil para el usuario.
+            """
 
         try:
+            llm = LLMClient()
             final_llm_result = llm.generate_text(
                 system_prompt=final_system_prompt,
                 user_prompt=final_user_prompt,
@@ -585,6 +609,7 @@ Redacta una respuesta clara, breve y útil para el usuario.
     # ------------------------------------------------------------
     else:
         try:
+            llm = LLMClient()
             action, action_metadata = choose_action(llm=llm,user_input=user_input,current_image_id=current_image_id,)
             llm_calls += 1
 

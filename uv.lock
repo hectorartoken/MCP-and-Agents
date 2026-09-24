@@ -678,7 +678,7 @@ wheels = [
 [[package]]
 name = "react-mcp-agent"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "mcp", extra = ["cli"] },
     { name = "numpy" },
