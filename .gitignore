@@ -12,6 +12,9 @@ uploads/
 # Resultados generados
 outputs/
 
+tests/
+evaluation/
+
 # Pesos de modelos
 *.pt
 *.onnx

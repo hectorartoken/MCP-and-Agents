@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 from PIL import Image, UnidentifiedImageError
@@ -27,38 +29,84 @@ ALLOWED_EXTENSIONS = {
 }
 
 
-def get_safe_image_path(image_id: str) -> Path:
-    """
-    Obtiene una imagen exclusivamente desde uploads/.
-    """
+def _validate_image_id(image_id: str) -> str:
+    """Valida que image_id sea solo un nombre de archivo seguro."""
+    image_id = image_id.strip()
 
-    if not image_id or image_id.strip() == "":
+    if not image_id:
         raise ValueError("image_id no puede estar vacío.")
 
-    image_path = (UPLOADS_DIR / image_id).resolve()
+    if "/" in image_id or "\\" in image_id or ".." in image_id:
+        raise ValueError(
+            "image_id no es válido. Solo se permite el nombre del archivo."
+        )
+
+    suffix = Path(image_id).suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise ValueError("Formato de imagen no permitido.")
+
+    return image_id
+
+
+def get_safe_image_path(image_id: str) -> Path:
+    """
+    Busca una imagen de forma segura primero en uploads/ y luego en outputs/.
+
+    Esto permite encadenar operaciones sobre imágenes ya generadas.
+    """
+    image_id = _validate_image_id(image_id)
+
+    upload_path = (UPLOADS_DIR / image_id).resolve()
+    output_path = (OUTPUTS_DIR / image_id).resolve()
+
     uploads_root = UPLOADS_DIR.resolve()
+    outputs_root = OUTPUTS_DIR.resolve()
 
-    if (
-        uploads_root not in image_path.parents
-        or image_path == uploads_root
-    ):
-        raise ValueError(
-            "Ruta no permitida. "
-            "La imagen debe estar dentro de uploads/."
-        )
+    if uploads_root not in upload_path.parents or upload_path == uploads_root:
+        raise ValueError("Ruta no permitida para uploads/.")
 
-    if image_path.suffix.lower() not in ALLOWED_EXTENSIONS:
-        raise ValueError(
-            "Formato de imagen no permitido."
-        )
+    if outputs_root not in output_path.parents or output_path == outputs_root:
+        raise ValueError("Ruta no permitida para outputs/.")
 
-    return image_path
+    if upload_path.exists():
+        return upload_path
+
+    if output_path.exists():
+        return output_path
+
+    # Se devuelve la ubicación esperada en uploads/ para permitir
+    # que la tool responda con ImageNotFoundError de forma consistente.
+    return upload_path
+
+
+def calculate_sha256(image_path: Path) -> str:
+    sha256 = hashlib.sha256()
+
+    with image_path.open("rb") as file:
+        while chunk := file.read(8192):
+            sha256.update(chunk)
+
+    return sha256.hexdigest()
+
+
+def build_output_image_id(
+    input_image_id: str,
+    operation_suffix: str,
+    extension: str | None = None,
+) -> str:
+    """
+    Genera un nombre único para una imagen producida por una tool.
+    """
+    input_path = Path(input_image_id)
+    ext = (extension or input_path.suffix or ".png").lower()
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    unique = uuid4().hex[:8]
+
+    return f"{input_path.stem}_{operation_suffix}_{timestamp}_{unique}{ext}"
+
 
 def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
-    """
-    Obtiene información básica sobre una imagen sin modificarla.
-    """
-
+    """Obtiene dimensiones, formato, modo, tamaño y SHA-256 de una imagen."""
     try:
         image_path = get_safe_image_path(image_id)
 
@@ -71,9 +119,8 @@ def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
                 "image_id": image_id,
             }
 
-        image_hash = calculate_sha256(image_path)
-
         file_size = image_path.stat().st_size
+        image_hash = calculate_sha256(image_path)
 
         with Image.open(image_path) as image:
             width, height = image.size
@@ -89,7 +136,7 @@ def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
             "format": image_format,
             "mode": image_mode,
             "file_size_bytes": file_size,
-            "sha256": image_hash
+            "sha256": image_hash,
         }
 
     except UnidentifiedImageError:
@@ -109,11 +156,10 @@ def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
             "message": str(error),
             "image_id": image_id,
         }
-def analizar_imagen(image_id: str) -> dict[str, Any]:
-    """
-    Obtiene estadísticas básicas de intensidad de una imagen.
-    """
 
+
+def analizar_imagen(image_id: str) -> dict[str, Any]:
+    """Obtiene estadísticas básicas de intensidad y canales RGB."""
     try:
         image_path = get_safe_image_path(image_id)
 
@@ -132,30 +178,35 @@ def analizar_imagen(image_id: str) -> dict[str, Any]:
 
         mean_rgb = array.mean(axis=(0, 1))
         std_rgb = array.std(axis=(0, 1))
-
         grayscale = array.mean(axis=2)
 
         return {
             "status": "success",
             "tool": "analizar_imagen",
             "image_id": image_id,
-
             "brightness": {
                 "mean": round(float(grayscale.mean()), 3),
                 "std": round(float(grayscale.std()), 3),
                 "min": round(float(grayscale.min()), 3),
                 "max": round(float(grayscale.max()), 3),
             },
-
             "channels": {
                 "red_mean": round(float(mean_rgb[0]), 3),
                 "green_mean": round(float(mean_rgb[1]), 3),
                 "blue_mean": round(float(mean_rgb[2]), 3),
-
                 "red_std": round(float(std_rgb[0]), 3),
                 "green_std": round(float(std_rgb[1]), 3),
                 "blue_std": round(float(std_rgb[2]), 3),
             },
+        }
+
+    except UnidentifiedImageError:
+        return {
+            "status": "error",
+            "tool": "analizar_imagen",
+            "error_type": "InvalidImageError",
+            "message": "El archivo no contiene una imagen válida.",
+            "image_id": image_id,
         }
 
     except Exception as error:
@@ -166,11 +217,149 @@ def analizar_imagen(image_id: str) -> dict[str, Any]:
             "message": str(error),
             "image_id": image_id,
         }
-def calculate_sha256(image_path: Path) -> str:
-    sha256 = hashlib.sha256()
 
-    with image_path.open("rb") as file:
-        while chunk := file.read(8192):
-            sha256.update(chunk)
 
-    return sha256.hexdigest()
+def rotar_imagen(
+    image_id: str,
+    rotation_degrees: int = 90,
+) -> dict[str, Any]:
+    """
+    Rota una imagen y guarda una nueva copia en outputs/.
+
+    Los grados positivos se interpretan en sentido horario.
+    """
+    try:
+        image_path = get_safe_image_path(image_id)
+
+        if not image_path.exists():
+            return {
+                "status": "error",
+                "tool": "rotar_imagen",
+                "error_type": "ImageNotFoundError",
+                "message": "La imagen no existe.",
+                "image_id": image_id,
+            }
+
+        degrees = int(rotation_degrees) % 360
+
+        if degrees == 0:
+            return {
+                "status": "error",
+                "tool": "rotar_imagen",
+                "error_type": "InvalidRotationError",
+                "message": "La rotación debe ser distinta de 0 grados.",
+                "image_id": image_id,
+            }
+
+        output_image_id = build_output_image_id(
+            input_image_id=image_id,
+            operation_suffix=f"rotada_{degrees}",
+        )
+        output_path = OUTPUTS_DIR / output_image_id
+
+        with Image.open(image_path) as image:
+            # Pillow usa ángulos positivos antihorarios.
+            # Se invierte el signo para que la API use grados positivos horarios.
+            rotated_image = image.rotate(-degrees, expand=True)
+            rotated_image.save(output_path)
+
+        with Image.open(output_path) as result_image:
+            width, height = result_image.size
+            image_format = result_image.format
+            image_mode = result_image.mode
+
+        return {
+            "status": "success",
+            "tool": "rotar_imagen",
+            "input_image_id": image_id,
+            "output_image_id": output_image_id,
+            "output_path": str(Path("outputs") / output_image_id),
+            "rotation_degrees": degrees,
+            "rotation_direction": "clockwise",
+            "width": width,
+            "height": height,
+            "format": image_format,
+            "mode": image_mode,
+            "sha256": calculate_sha256(output_path),
+        }
+
+    except UnidentifiedImageError:
+        return {
+            "status": "error",
+            "tool": "rotar_imagen",
+            "error_type": "InvalidImageError",
+            "message": "El archivo no contiene una imagen válida.",
+            "image_id": image_id,
+        }
+
+    except Exception as error:
+        return {
+            "status": "error",
+            "tool": "rotar_imagen",
+            "error_type": type(error).__name__,
+            "message": str(error),
+            "image_id": image_id,
+        }
+
+
+def convertir_blanco_negro(image_id: str) -> dict[str, Any]:
+    """
+    Convierte una imagen a escala de grises y guarda el resultado en outputs/.
+    """
+    try:
+        image_path = get_safe_image_path(image_id)
+
+        if not image_path.exists():
+            return {
+                "status": "error",
+                "tool": "convertir_blanco_negro",
+                "error_type": "ImageNotFoundError",
+                "message": "La imagen no existe.",
+                "image_id": image_id,
+            }
+
+        output_image_id = build_output_image_id(
+            input_image_id=image_id,
+            operation_suffix="blanco_negro",
+        )
+        output_path = OUTPUTS_DIR / output_image_id
+
+        with Image.open(image_path) as image:
+            grayscale_image = image.convert("L")
+            grayscale_image.save(output_path)
+
+        with Image.open(output_path) as result_image:
+            width, height = result_image.size
+            image_format = result_image.format
+            image_mode = result_image.mode
+
+        return {
+            "status": "success",
+            "tool": "convertir_blanco_negro",
+            "input_image_id": image_id,
+            "output_image_id": output_image_id,
+            "output_path": str(Path("outputs") / output_image_id),
+            "width": width,
+            "height": height,
+            "format": image_format,
+            "mode": image_mode,
+            "sha256": calculate_sha256(output_path),
+        }
+
+    except UnidentifiedImageError:
+        return {
+            "status": "error",
+            "tool": "convertir_blanco_negro",
+            "error_type": "InvalidImageError",
+            "message": "El archivo no contiene una imagen válida.",
+            "image_id": image_id,
+        }
+
+    except Exception as error:
+        return {
+            "status": "error",
+            "tool": "convertir_blanco_negro",
+            "error_type": type(error).__name__,
+            "message": str(error),
+            "image_id": image_id,
+        }
