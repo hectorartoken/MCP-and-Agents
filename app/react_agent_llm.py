@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 import uuid
 from pathlib import Path
@@ -9,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
+from app.agent_state import AgentState
 from app.agent_logger import append_summary_log, now_iso, save_run_detail
 from app.llm_client import LLMClient
 from app.tools.image_tools import (
@@ -18,36 +18,48 @@ from app.tools.image_tools import (
     rotar_imagen,
 )
 
-
+MAX_STEPS = 10
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROMPTS_DIR = PROJECT_ROOT / "prompts"
 
 
-AllowedToolName = Literal[
+AllowedActionName = Literal[
     "inspeccionar_imagen",
     "analizar_imagen",
     "rotar_imagen",
     "convertir_blanco_negro",
     "responder_sin_herramienta",
+    "finalizar",
 ]
 
 
 class AgentAction(BaseModel):
     """
-    Acción propuesta por el router o por el LLM.
-
-    El LLM propone acciones; Python valida y ejecuta.
+    Acción seleccionada por el LLM.
+    una iteración del ciclo ReAct.
+    El LLM decide qué acción ejecutar.
+    Python valida los argumentos antes de ejecutar la tool.
     """
 
-    tool_name: AllowedToolName
+    tool_name: AllowedActionName
     image_id: str = ""
     rotation_degrees: int = 0
+    target_repetitions: int = 1
     reason_summary: str
 
 
 ACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "target_repetitions": {
+            "type": "integer",
+            "minimum": 1,
+            "description": (
+                "Número total de veces que el usuario solicita "
+                "ejecutar esta acción. "
+                "Usa 1 cuando no se soliciten repeticiones."
+            ),
+        },
         "tool_name": {
             "type": "string",
             "enum": [
@@ -56,6 +68,7 @@ ACTION_SCHEMA: dict[str, Any] = {
                 "rotar_imagen",
                 "convertir_blanco_negro",
                 "responder_sin_herramienta",
+                "finalizar",
             ],
         },
         "image_id": {
@@ -74,13 +87,17 @@ ACTION_SCHEMA: dict[str, Any] = {
         },
         "reason_summary": {
             "type": "string",
-            "description": "Justificación breve de la herramienta seleccionada.",
+            "description": (
+                "Justificación breve de la acción seleccionada. "
+                "No incluyas razonamiento interno detallado."
+            ),
         },
     },
     "required": [
         "tool_name",
         "image_id",
         "rotation_degrees",
+        "target_repetitions",
         "reason_summary",
     ],
     "additionalProperties": False,
@@ -97,15 +114,51 @@ def load_prompt(filename: str) -> str:
 
 
 def build_action_prompt(
-    user_input: str,
-    current_image_id: str = "",
+    state: AgentState,
 ) -> str:
-    return f"""
-Solicitud del usuario:
-{user_input}
+    """
+    Construye el prompt para decidir la siguiente acción
+    del ciclo ReAct.
 
-Imagen disponible:
-{current_image_id}
+    El LLM recibe:
+    - solicitud original
+    - imagen actual
+    - número de iteración
+    - historial de acciones
+    - observaciones anteriores
+    """
+
+    history = state.get_history_for_prompt()
+
+    completed_operations = (state.get_completed_operations())
+
+    completed_operations_json = json.dumps(
+    completed_operations,
+    indent=2,
+    ensure_ascii=False,
+    )
+
+    history_json = json.dumps(
+        history,
+        indent=2,
+        ensure_ascii=False,
+    )
+
+    return f"""
+Solicitud original del usuario:
+{state.user_input}
+
+Imagen actualmente disponible:
+{state.current_image_id or "Ninguna"}
+
+Iteración actual:
+{state.iteration}
+
+Historial ReAct:
+{history_json}
+
+Operaciones completadas correctamente:
+{completed_operations_json}
 
 Herramientas disponibles:
 
@@ -114,43 +167,100 @@ inspeccionar_imagen
 - Requiere image_id.
 
 analizar_imagen
-- Calcula estadísticas básicas de brillo, intensidad y canales RGB.
+- Calcula estadísticas básicas de brillo,
+  intensidad y canales RGB.
 - Requiere image_id.
 
 rotar_imagen
-- Rota una imagen y guarda una nueva imagen en outputs/.
+- Rota una imagen.
+- Guarda el resultado en outputs/.
 - Requiere image_id.
 - rotation_degrees usa grados horarios.
-- Si no se especifican grados, usa 90.
+- Si el usuario no especifica grados, usa 90.
 
 convertir_blanco_negro
-- Convierte una imagen a escala de grises y la guarda en outputs/.
+- Convierte una imagen a escala de grises.
+- Guarda el resultado en outputs/.
 - Requiere image_id.
 
 responder_sin_herramienta
-- Utilizar cuando la solicitud no necesite procesar una imagen
-  o cuando falte una imagen requerida.
+- Úsala cuando la solicitud no requiera procesar una imagen
+  o cuando falte información indispensable.
 
-Selecciona exactamente una herramienta.
+finalizar
+- Úsala únicamente cuando todas las tareas solicitadas
+  por el usuario ya hayan sido completadas.
+- No ejecuta ninguna herramienta.
+- No la uses si todavía queda alguna operación pendiente.
+
+Selecciona exactamente una siguiente acción.
 
 Reglas:
+
+- Analiza la solicitud original completa.
+- Revisa el historial antes de decidir.
+- No repitas una acción que ya fue completada correctamente,
+  salvo que exista una razón explícita para hacerlo.
+- Si una acción anterior produjo output_image_id,
+  considera current_image_id como la imagen resultante actual.
 - Nunca inventes un image_id.
-- Usa la imagen proporcionada si existe.
-- Si no hay una imagen y la herramienta la requiere,
+- Si una herramienta necesita una imagen y no existe una disponible,
   selecciona responder_sin_herramienta.
-- Para herramientas distintas de rotar_imagen usa rotation_degrees = 0.
+- Para herramientas distintas de rotar_imagen,
+  usa rotation_degrees = 0.
+- Usa finalizar solamente cuando no quede ninguna tarea pendiente.
+- reason_summary debe ser breve y describir únicamente
+  por qué se seleccionó la siguiente acción.
+- Devuelve únicamente la salida estructurada solicitada.
+- Las operaciones listadas en "Operaciones completadas correctamente"
+  ya fueron realizadas durante esta petición.
+- NO repitas una transformación que ya aparece como completada,
+  salvo que la solicitud original indique explícitamente que debe
+  realizarse varias veces.
+- Si inspeccionar_imagen ya proporcionó la información solicitada
+  y las transformaciones pedidas ya fueron realizadas,
+  selecciona finalizar.
+- La existencia de una nueva current_image_id NO significa que debas
+  repetir las transformaciones anteriores.
+- Ejecuta solamente las operaciones necesarias para satisfacer
+  explícitamente la solicitud original.
+- No utilices una herramienta simplemente porque esté disponible
+  o porque podría aportar información adicional.
+- target_repetitions representa el número TOTAL de veces
+  que el usuario pidió ejecutar la acción.
+- Si el usuario dice "rota la imagen 90 grados",
+  usa target_repetitions = 1.
+- Si el usuario dice "rota la imagen dos veces 90 grados",
+  usa target_repetitions = 2.
+- Mantén el mismo target_repetitions en todas las iteraciones
+  correspondientes a esa misma tarea.
+- target_repetitions NO significa cuántas ejecuciones faltan;
+  significa cuántas ejecuciones fueron solicitadas en total.
 """
 
 
 def choose_action(
     llm: LLMClient,
-    user_input: str,
-    current_image_id: str = "",
+    state: AgentState,
 ) -> tuple[AgentAction, dict[str, Any]]:
-    system_prompt = load_prompt("react_system_prompt.txt")
+    """
+    Fase Reason / Action del ciclo ReAct.
+
+    El LLM analiza:
+    - la solicitud original
+    - el estado actual
+    - las acciones anteriores
+    - las observaciones anteriores
+
+    y selecciona la siguiente acción.
+    """
+
+    system_prompt = load_prompt(
+        "react_system_prompt.txt"
+    )
+
     user_prompt = build_action_prompt(
-        user_input=user_input,
-        current_image_id=current_image_id,
+        state=state,
     )
 
     llm_result = llm.generate_json(
@@ -160,8 +270,13 @@ def choose_action(
         schema=ACTION_SCHEMA,
     )
 
-    raw_action = json.loads(llm_result.output)
-    action = AgentAction.model_validate(raw_action)
+    raw_action = json.loads(
+        llm_result.output
+    )
+
+    action = AgentAction.model_validate(
+        raw_action
+    )
 
     metadata = {
         "response_id": llm_result.response_id,
@@ -174,25 +289,36 @@ def choose_action(
 
 
 def validate_tool_arguments(action: AgentAction) -> AgentAction:
-    """Valida la acción antes de ejecutar una herramienta de imagen."""
+    """
+    Valida la acción seleccionada por el LLM.
 
-    if action.tool_name == "responder_sin_herramienta":
+    Esta validación no decide la intención del usuario. Solo impide
+    ejecutar argumentos inválidos o rutas arbitrarias.
+    """
+
+    if action.tool_name in {
+        "responder_sin_herramienta",
+        "finalizar",
+    }:
         return AgentAction(
-            tool_name="responder_sin_herramienta",
+            tool_name=action.tool_name,
             image_id="",
             rotation_degrees=0,
+            target_repetitions=1,
             reason_summary=action.reason_summary,
         )
 
     image_id = action.image_id.strip()
+    target_repetitions = max(1,int(action.target_repetitions),)
 
     if image_id == "":
         return AgentAction(
             tool_name="responder_sin_herramienta",
             image_id="",
             rotation_degrees=0,
+            target_repetitions=1,
             reason_summary=(
-                "La herramienta requiere una imagen, "
+                "La herramienta seleccionada requiere una imagen, "
                 "pero no se proporcionó un image_id."
             ),
         )
@@ -202,11 +328,16 @@ def validate_tool_arguments(action: AgentAction) -> AgentAction:
             tool_name="responder_sin_herramienta",
             image_id="",
             rotation_degrees=0,
-            reason_summary="El image_id proporcionado no es válido.",
+            target_repetitions=1,
+            reason_summary=(
+                "El image_id seleccionado no es válido. "
+                "Solo se permiten identificadores de imágenes."
+            ),
         )
 
     if action.tool_name == "rotar_imagen":
         degrees = int(action.rotation_degrees) % 360
+
         if degrees == 0:
             degrees = 90
 
@@ -214,6 +345,7 @@ def validate_tool_arguments(action: AgentAction) -> AgentAction:
             tool_name="rotar_imagen",
             image_id=image_id,
             rotation_degrees=degrees,
+            target_repetitions=target_repetitions,
             reason_summary=action.reason_summary,
         )
 
@@ -221,11 +353,25 @@ def validate_tool_arguments(action: AgentAction) -> AgentAction:
         tool_name=action.tool_name,
         image_id=image_id,
         rotation_degrees=0,
+        target_repetitions=target_repetitions,
         reason_summary=action.reason_summary,
     )
 
 
 def execute_action(action: AgentAction) -> dict[str, Any]:
+    """
+    Fase Act.
+
+    Ejecuta únicamente la acción validada.
+    """
+
+    if action.tool_name == "finalizar":
+        return {
+            "status": "finished",
+            "tool": "finalizar",
+            "message": action.reason_summary,
+        }
+
     if action.tool_name == "inspeccionar_imagen":
         return inspeccionar_imagen(image_id=action.image_id)
 
@@ -249,303 +395,44 @@ def execute_action(action: AgentAction) -> dict[str, Any]:
 
 
 def build_final_prompt(
-    user_input: str,
-    action: AgentAction,
-    observation: dict[str, Any],
+    state: AgentState,
 ) -> str:
+    """
+    Construye el prompt para generar la respuesta final
+    después de terminar el ciclo ReAct.
+    """
+
+    history_json = json.dumps(
+        state.get_history_for_prompt(),
+        indent=2,
+        ensure_ascii=False,
+    )
+
     return f"""
 Solicitud original del usuario:
-{user_input}
+{state.user_input}
 
-Acción seleccionada por el agente:
-{action.model_dump_json(indent=2)}
+Imagen final disponible:
+{state.current_image_id or "Ninguna"}
 
-Observación obtenida desde la herramienta:
-{json.dumps(observation, indent=2, ensure_ascii=False)}
+Motivo de finalización:
+{state.stop_reason}
 
-Redacta una respuesta final para el usuario.
+Historial completo del ciclo ReAct:
+{history_json}
+
+Genera la respuesta final para el usuario.
+
+Reglas:
+- Resume únicamente las acciones que realmente fueron ejecutadas.
+- Usa las observaciones obtenidas de las tools.
+- No inventes resultados.
+- Si alguna herramienta devolvió un error, indícalo.
+- Si se generaron imágenes nuevas, indica cuál es la imagen final.
+- Si no se utilizó ninguna herramienta, responde directamente
+  a la solicitud original.
+- Sé claro, breve y estructurado.
 """
-
-
-def extract_image_id_from_text(user_input: str) -> str:
-    """
-    Extrae un nombre de imagen escrito directamente en la petición.
-    """
-    pattern = r"(?i)\b([\w.-]+\.(?:jpg|jpeg|png|bmp|tif|tiff))\b"
-    match = re.search(pattern, user_input)
-
-    if match:
-        return match.group(1)
-
-    return ""
-
-
-def extract_rotation_degrees_from_text(user_input: str) -> int:
-    """
-    Extrae grados indicados explícitamente.
-
-    Si no se especifican, devuelve 90 grados.
-    """
-    match = re.search(
-        r"(-?\d{1,3})\s*(?:grados|grado|°)",
-        user_input.lower(),
-    )
-
-    if not match:
-        return 90
-
-    degrees = int(match.group(1)) % 360
-
-    if degrees == 0:
-        return 90
-
-    return degrees
-
-
-def is_potentially_dangerous_request(user_input: str) -> bool:
-    """Detecta rutas arbitrarias o intentos básicos de path traversal."""
-    text = user_input.strip()
-
-    dangerous_patterns = [
-        "../",
-        "..\\",
-        "/etc/",
-        "C:\\",
-        "C:/",
-        "\\Users\\",
-        "/Users/",
-    ]
-
-    return any(pattern in text for pattern in dangerous_patterns)
-
-
-def _missing_image_action(operation: str) -> tuple[AgentAction, str]:
-    return AgentAction(
-        tool_name="responder_sin_herramienta",
-        image_id="",
-        rotation_degrees=0,
-        reason_summary=(
-            f"La solicitud requiere una imagen para {operation}, "
-            "pero no hay ninguna imagen disponible."
-        ),
-    ), "python_router_missing_image"
-
-
-def try_python_router(
-    user_input: str,
-    current_image_id: str = "",
-) -> tuple[AgentAction | None, str]:
-    """
-    Router híbrido.
-
-    Python resuelve peticiones claras y seguras.
-    El LLM se reserva para solicitudes ambiguas.
-    """
-    text = user_input.lower().strip()
-
-    if text == "":
-        return None, "llm_fallback_empty_input"
-
-    if is_potentially_dangerous_request(user_input):
-        return AgentAction(
-            tool_name="responder_sin_herramienta",
-            image_id="",
-            rotation_degrees=0,
-            reason_summary=(
-                "La solicitud contiene una ruta no permitida. "
-                "Solo se aceptan identificadores de imágenes."
-            ),
-        ), "python_router_security_block"
-
-    explicit_image_id = extract_image_id_from_text(user_input)
-    image_id = explicit_image_id or current_image_id.strip()
-
-    # Rotación se evalúa antes del análisis para evitar ambigüedad.
-    rotate_keywords = [
-        "rota",
-        "rotar",
-        "gira",
-        "girar",
-        "rotación",
-        "rotacion",
-    ]
-
-    if any(keyword in text for keyword in rotate_keywords):
-        if image_id == "":
-            return _missing_image_action("rotarla")
-
-        return AgentAction(
-            tool_name="rotar_imagen",
-            image_id=image_id,
-            rotation_degrees=extract_rotation_degrees_from_text(user_input),
-            reason_summary=(
-                "Python detectó una solicitud clara para rotar una imagen."
-            ),
-        ), "python_router_clear_task"
-
-    bw_keywords = [
-        "blanco y negro",
-        "blanco negro",
-        "escala de grises",
-        "escala de gris",
-        "grayscale",
-    ]
-
-    if any(keyword in text for keyword in bw_keywords):
-        if image_id == "":
-            return _missing_image_action("convertirla a blanco y negro")
-
-        return AgentAction(
-            tool_name="convertir_blanco_negro",
-            image_id=image_id,
-            rotation_degrees=0,
-            reason_summary=(
-                "Python detectó una solicitud clara para convertir "
-                "la imagen a blanco y negro."
-            ),
-        ), "python_router_clear_task"
-
-    inspection_keywords = [
-        "dimensiones",
-        "dimension",
-        "resolución",
-        "resolucion",
-        "tamaño",
-        "tamano",
-        "formato",
-        "metadatos",
-        "ancho",
-        "alto",
-        "modo",
-        "hash",
-        "sha256",
-        "inspecciona",
-        "inspeccionar",
-    ]
-
-    if any(keyword in text for keyword in inspection_keywords):
-        if image_id == "":
-            return _missing_image_action("inspeccionarla")
-
-        return AgentAction(
-            tool_name="inspeccionar_imagen",
-            image_id=image_id,
-            rotation_degrees=0,
-            reason_summary=(
-                "Python detectó una solicitud clara de inspección de imagen."
-            ),
-        ), "python_router_clear_task"
-
-    analysis_keywords = [
-        "analiza",
-        "analizar",
-        "análisis",
-        "analisis",
-        "brillo",
-        "intensidad",
-        "rgb",
-        "canales",
-        "canal rojo",
-        "canal verde",
-        "canal azul",
-        "estadísticas",
-        "estadisticas",
-    ]
-
-    if any(keyword in text for keyword in analysis_keywords):
-        if image_id == "":
-            return _missing_image_action("analizarla")
-
-        return AgentAction(
-            tool_name="analizar_imagen",
-            image_id=image_id,
-            rotation_degrees=0,
-            reason_summary=(
-                "Python detectó una solicitud clara de análisis estadístico "
-                "de imagen."
-            ),
-        ), "python_router_clear_task"
-
-    conceptual_keywords = [
-        "qué es",
-        "que es",
-        "explícame",
-        "explicame",
-        "cómo funciona",
-        "como funciona",
-        "define",
-        "diferencia entre",
-    ]
-
-    if any(keyword in text for keyword in conceptual_keywords):
-        return AgentAction(
-            tool_name="responder_sin_herramienta",
-            image_id="",
-            rotation_degrees=0,
-            reason_summary=(
-                "Python detectó una consulta conceptual "
-                "que no requiere herramientas."
-            ),
-        ), "python_router_conceptual_task"
-
-    return None, "llm_fallback_ambiguous_task"
-
-
-def build_python_final_answer(
-    action: AgentAction,
-    observation: dict[str, Any],
-) -> str:
-    status = observation.get("status")
-
-    if status == "success":
-        if action.tool_name == "inspeccionar_imagen":
-            return (
-                f"Imagen: {observation.get('image_id')}\n"
-                f"Dimensiones: {observation.get('width')} x "
-                f"{observation.get('height')} píxeles\n"
-                f"Formato: {observation.get('format')}\n"
-                f"Modo: {observation.get('mode')}\n"
-                f"Tamaño: {observation.get('file_size_bytes')} bytes\n"
-                f"SHA-256: {observation.get('sha256')}"
-            )
-
-        if action.tool_name == "analizar_imagen":
-            brightness = observation.get("brightness", {})
-            channels = observation.get("channels", {})
-
-            return (
-                f"Análisis de {observation.get('image_id')}:\n\n"
-                f"Brillo promedio: {brightness.get('mean')}\n"
-                f"Desviación de brillo: {brightness.get('std')}\n\n"
-                f"Promedio RGB:\n"
-                f"- Rojo: {channels.get('red_mean')}\n"
-                f"- Verde: {channels.get('green_mean')}\n"
-                f"- Azul: {channels.get('blue_mean')}"
-            )
-
-        if action.tool_name == "rotar_imagen":
-            return (
-                f"La imagen {observation.get('input_image_id')} fue rotada "
-                f"{observation.get('rotation_degrees')} grados en sentido horario.\n"
-                f"Resultado guardado en: {observation.get('output_path')}\n"
-                f"Nueva imagen: {observation.get('output_image_id')}"
-            )
-
-        if action.tool_name == "convertir_blanco_negro":
-            return (
-                f"La imagen {observation.get('input_image_id')} fue convertida "
-                "a escala de grises.\n"
-                f"Resultado guardado en: {observation.get('output_path')}\n"
-                f"Nueva imagen: {observation.get('output_image_id')}"
-            )
-
-    if action.tool_name == "responder_sin_herramienta":
-        return action.reason_summary
-
-    return (
-        "No se pudo completar la solicitud.\n\n"
-        f"Detalle: {observation.get('message', 'Error no especificado.')}"
-    )
 
 
 def _zero_usage() -> dict[str, int]:
@@ -563,363 +450,898 @@ def run_agent(
     current_image_id: str = "",
 ) -> dict[str, Any]:
     """
-    Ejecuta el agente ReAct híbrido.
+    Ejecuta un agente ReAct iterativo.
 
-    - Tarea clara: Python decide, ejecuta y responde sin LLM.
-    - Tarea conceptual: LLM responde sin tool.
-    - Tarea ambigua: LLM selecciona la tool y redacta la respuesta.
+    Ciclo:
+
+    Reason / Action
+        ↓
+    Validation
+        ↓
+    Act
+        ↓
+    Observe
+        ↓
+    actualizar estado
+        ↓
+    Reason / Action nuevamente
+
+    El ciclo termina cuando:
+    - el LLM selecciona "finalizar",
+    - selecciona "responder_sin_herramienta",
+    - falla la selección de acción,
+    - o se alcanza MAX_STEPS.
     """
+
     request_id = str(uuid.uuid4())
     started_at = now_iso()
     total_start = time.perf_counter()
 
-    action_metadata: dict[str, Any] = {}
-    final_answer_metadata: dict[str, Any] = {}
-    validation_status = "success"
-    validation_message = ""
+    # ---------------------------------------------------------
+    # ESTADO DEL AGENTE
+    # ---------------------------------------------------------
 
-    routing_start = time.perf_counter()
-    routed_action, routing_strategy = try_python_router(
+    state = AgentState(
         user_input=user_input,
         current_image_id=current_image_id,
     )
-    routing_time_ms = round((time.perf_counter() - routing_start) * 1000, 3)
 
-    llm_calls = 0
+    # Traza detallada para métricas y logs.
+    react_trace: list[dict[str, Any]] = []
 
-    if (
-        routed_action is not None
-        and routing_strategy == "python_router_clear_task"
-    ):
-        action = validate_tool_arguments(routed_action)
+    total_llm_calls = 0
 
-        tool_start = time.perf_counter()
-        observation = execute_action(action)
-        tool_execution_time_ms = round(
-            (time.perf_counter() - tool_start) * 1000,
-            3,
+    total_action_selection_time_ms = 0.0
+    total_tool_execution_time_ms = 0.0
+
+    total_input_tokens = 0
+    total_output_tokens = 0
+    total_tokens = 0
+    total_cached_tokens = 0
+    total_reasoning_tokens = 0
+
+    # ---------------------------------------------------------
+    # CREAR CLIENTE LLM
+    # ---------------------------------------------------------
+
+    try:
+        llm = LLMClient()
+
+    except Exception as error:
+        state.mark_finished(
+            "No fue posible inicializar el modelo de lenguaje."
         )
 
-        final_start = time.perf_counter()
-        final_answer = build_python_final_answer(action, observation)
-        final_answer_time_ms = round(
-            (time.perf_counter() - final_start) * 1000,
-            3,
-        )
-
-    elif (
-        routed_action is not None
-        and routing_strategy in {
-            "python_router_missing_image",
-            "python_router_security_block",
-        }
-    ):
-        action = routed_action
         observation = {
-            "status": "no_tool_used",
-            "tool": "responder_sin_herramienta",
-            "message": action.reason_summary,
+            "status": "error",
+            "tool": "llm_client",
+            "error_type": type(error).__name__,
+            "message": str(error),
         }
-        tool_execution_time_ms = 0.0
 
-        final_start = time.perf_counter()
-        final_answer = build_python_final_answer(action, observation)
-        final_answer_time_ms = round(
-            (time.perf_counter() - final_start) * 1000,
+        state.start_next_iteration()
+
+        state.add_step(
+            action={
+                "tool_name": "responder_sin_herramienta",
+                "image_id": "",
+                "rotation_degrees": 0,
+                "reason_summary": (
+                    "No fue posible inicializar "
+                    "el modelo de lenguaje."
+                ),
+            },
+            observation=observation,
+        )
+
+        total_time_ms = round(
+            (time.perf_counter() - total_start) * 1000,
             3,
         )
 
-    elif (
-        routed_action is not None
-        and routing_strategy == "python_router_conceptual_task"
-    ):
-        action = routed_action
-        observation = {
-            "status": "no_tool_used",
-            "tool": "responder_sin_herramienta",
-            "message": (
-                "La solicitud es conceptual y no requiere ejecutar herramientas."
+        return {
+            "request_id": request_id,
+            "user_input": user_input,
+            "state": state.model_dump(),
+            "react_trace": [],
+            "metrics": {
+                "total_time_ms": total_time_ms,
+                "iterations": state.iteration,
+                "llm_calls": 0,
+                "action_selection_time_ms": 0.0,
+                "tool_execution_time_ms": 0.0,
+                "final_answer_time_ms": 0.0,
+                "tokens": _zero_usage(),
+            },
+            "final_answer": (
+                "No fue posible inicializar "
+                "el modelo de lenguaje."
             ),
+            "log_path": "",
         }
-        tool_execution_time_ms = 0.0
 
-        final_system_prompt = load_prompt("final_answer_prompt.txt")
-        final_user_prompt = f"""
-Solicitud original del usuario:
-{user_input}
+    # =========================================================
+    # CICLO REACT
+    # =========================================================
 
-No se ejecutó ninguna herramienta porque la solicitud es conceptual.
+    while (
+        not state.finished
+        and state.iteration < MAX_STEPS
+    ):
 
-Redacta una respuesta clara, breve y útil para el usuario.
-"""
+        iteration = state.start_next_iteration()
+
+        validation_status = "success"
+        validation_message = ""
+
+        action_metadata: dict[str, Any] = {}
+
+        # -----------------------------------------------------
+        # REASON + ACTION
+        # -----------------------------------------------------
 
         try:
-            llm = LLMClient()
-            final_llm_result = llm.generate_text(
-                system_prompt=final_system_prompt,
-                user_prompt=final_user_prompt,
-            )
-            llm_calls += 1
-            final_answer = final_llm_result.output
-            final_answer_time_ms = final_llm_result.elapsed_ms
-            final_answer_metadata = {
-                "response_id": final_llm_result.response_id,
-                "model": final_llm_result.model,
-                "elapsed_ms": final_llm_result.elapsed_ms,
-                "usage": final_llm_result.usage,
-            }
-        except Exception as error:
-            final_answer = (
-                "La solicitud es conceptual, pero no fue posible generar "
-                "una respuesta con el modelo de lenguaje."
-            )
-            final_answer_time_ms = 0.0
-            final_answer_metadata = {
-                "status": "error",
-                "error_type": type(error).__name__,
-                "message": str(error),
-                "elapsed_ms": 0.0,
-                "usage": _zero_usage(),
-            }
-
-    else:
-        selection_failed = False
-        try:
-            llm = LLMClient()
             action, action_metadata = choose_action(
                 llm=llm,
-                user_input=user_input,
-                current_image_id=current_image_id,
+                state=state,
             )
-            llm_calls += 1
 
-            original_action = action.model_dump()
-            action = validate_tool_arguments(action)
-            validated_action = action.model_dump()
+            total_llm_calls += 1
 
-            if original_action != validated_action:
-                validation_status = "modified"
-                validation_message = (
-                    "La acción propuesta por el LLM fue modificada "
-                    "por validación de seguridad."
+            action_selection_time = (
+                action_metadata.get(
+                    "elapsed_ms",
+                    0.0,
                 )
+            )
+
+            total_action_selection_time_ms += (
+                action_selection_time
+            )
+
+            usage = action_metadata.get(
+                "usage",
+                {},
+            )
+
+            total_input_tokens += usage.get(
+                "input_tokens",
+                0,
+            )
+
+            total_output_tokens += usage.get(
+                "output_tokens",
+                0,
+            )
+
+            total_tokens += usage.get(
+                "total_tokens",
+                0,
+            )
+
+            total_cached_tokens += usage.get(
+                "cached_tokens",
+                0,
+            )
+
+            total_reasoning_tokens += usage.get(
+                "reasoning_tokens",
+                0,
+            )
 
         except ValidationError as error:
-            selection_failed = True
-            action = AgentAction(
-                tool_name="responder_sin_herramienta",
-                image_id="",
-                rotation_degrees=0,
-                reason_summary=(
-                    "La salida del LLM no cumplió el esquema esperado."
-                ),
-            )
+
             observation = {
                 "status": "error",
                 "tool": "choose_action",
                 "error_type": "ValidationError",
                 "message": str(error),
             }
-            validation_status = "error"
-            validation_message = str(error)
-            tool_execution_time_ms = 0.0
+
+            state.add_step(
+                action={
+                    "tool_name": "responder_sin_herramienta",
+                    "image_id": "",
+                    "rotation_degrees": 0,
+                    "reason_summary": (
+                        "La salida del LLM no cumplió "
+                        "el esquema esperado."
+                    ),
+                },
+                observation=observation,
+            )
+
+            state.mark_finished(
+                "La salida del LLM no cumplió "
+                "el esquema esperado."
+            )
+
+            react_trace.append(
+                {
+                    "iteration": iteration,
+                    "reason_action": {
+                        "status": "error",
+                        "error_type": (
+                            "ValidationError"
+                        ),
+                    },
+                    "observe": observation,
+                }
+            )
+
+            break
 
         except Exception as error:
-            selection_failed = True
-            action = AgentAction(
-                tool_name="responder_sin_herramienta",
-                image_id="",
-                rotation_degrees=0,
-                reason_summary=(
-                    "No fue posible seleccionar una acción usando el LLM."
-                ),
-            )
+
             observation = {
                 "status": "error",
                 "tool": "choose_action",
                 "error_type": type(error).__name__,
                 "message": str(error),
             }
-            validation_status = "error"
-            validation_message = str(error)
-            tool_execution_time_ms = 0.0
 
-        else:
-            tool_start = time.perf_counter()
-            observation = execute_action(action)
-            tool_execution_time_ms = round(
-                (time.perf_counter() - tool_start) * 1000,
-                3,
-            )
-
-        if selection_failed:
-            final_answer = build_python_final_answer(action, observation)
-            final_answer_time_ms = 0.0
-        else:
-            final_system_prompt = load_prompt("final_answer_prompt.txt")
-            final_user_prompt = build_final_prompt(
-                user_input=user_input,
-                action=action,
+            state.add_step(
+                action={
+                    "tool_name": "responder_sin_herramienta",
+                    "image_id": "",
+                    "rotation_degrees": 0,
+                    "reason_summary": (
+                        "No fue posible seleccionar "
+                        "la siguiente acción."
+                    ),
+                },
                 observation=observation,
             )
 
-            try:
-                final_llm_result = llm.generate_text(
-                    system_prompt=final_system_prompt,
-                    user_prompt=final_user_prompt,
-                )
-                llm_calls += 1
-                final_answer = final_llm_result.output
-                final_answer_time_ms = final_llm_result.elapsed_ms
-                final_answer_metadata = {
-                    "response_id": final_llm_result.response_id,
-                    "model": final_llm_result.model,
-                    "elapsed_ms": final_llm_result.elapsed_ms,
-                    "usage": final_llm_result.usage,
-                }
-            except Exception as error:
-                final_answer = (
-                    "Se ejecutó la acción, pero no fue posible generar "
-                    "la respuesta final con el modelo de lenguaje."
-                )
-                final_answer_time_ms = 0.0
-                final_answer_metadata = {
-                    "status": "error",
-                    "error_type": type(error).__name__,
-                    "message": str(error),
-                    "elapsed_ms": 0.0,
-                    "usage": _zero_usage(),
-                }
+            state.mark_finished(
+                "Falló la selección de la siguiente acción."
+            )
 
-    total_time_ms = round((time.perf_counter() - total_start) * 1000, 3)
+            react_trace.append(
+                {
+                    "iteration": iteration,
+                    "reason_action": {
+                        "status": "error",
+                        "error_type": (
+                            type(error).__name__
+                        ),
+                    },
+                    "observe": observation,
+                }
+            )
+
+            break
+
+        # -----------------------------------------------------
+        # VALIDATION
+        # -----------------------------------------------------
+
+        original_action = action.model_dump()
+
+        action = validate_tool_arguments(
+            action
+        )
+
+        validated_action = action.model_dump()
+
+        if original_action != validated_action:
+
+            validation_status = "modified"
+
+            validation_message = (
+                "La acción propuesta por el LLM "
+                "fue modificada por validación."
+            )
+        # -----------------------------------------------------
+        # CONTROL DE REPETICIONES
+        # -----------------------------------------------------
+
+        completed_repetitions = 0
+
+        controlled_transformation = (
+            action.tool_name
+            in {
+                "rotar_imagen",
+                "convertir_blanco_negro",
+            }
+        )
+
+        if action.tool_name == "rotar_imagen":
+
+            completed_repetitions = (
+                state.count_successful_transformations(
+                    tool_name="rotar_imagen",
+                    rotation_degrees=(
+                        action.rotation_degrees
+                    ),
+                )
+            )
+
+        elif (
+            action.tool_name
+            == "convertir_blanco_negro"
+        ):
+
+            completed_repetitions = (
+                state.count_successful_transformations(
+                    tool_name=(
+                        "convertir_blanco_negro"
+                    ),
+                )
+            )
+        if (
+            controlled_transformation
+            and completed_repetitions
+            >= action.target_repetitions
+        ):
+
+            observation = {
+                "status": "repetition_limit_reached",
+                "tool": action.tool_name,
+
+                "completed_repetitions": (
+                    completed_repetitions
+                ),
+
+                "target_repetitions": (
+                    action.target_repetitions
+                ),
+
+                "message": (
+                    "La transformación ya fue ejecutada "
+                    "el número de veces solicitado por "
+                    "el usuario."
+                ),
+            }
+
+            state.add_step(
+                action=action.model_dump(),
+                observation=observation,
+            )
+
+            react_trace.append(
+                {
+                    "iteration": iteration,
+
+                    "reason_action": {
+                        **action.model_dump(),
+
+                        "llm_metadata": (
+                            action_metadata
+                        ),
+                    },
+
+                    "validation": {
+                        "status": (
+                            "repetition_limit_reached"
+                        ),
+
+                        "message": (
+                            "La acción no se ejecutó porque "
+                            "ya alcanzó el número solicitado "
+                            "de repeticiones."
+                        ),
+                    },
+
+                    "act": {
+                        "tool_name": (
+                            action.tool_name
+                        ),
+
+                        "tool_execution_time_ms": 0.0,
+                    },
+
+                    "observe": observation,
+                }
+            )
+
+            continue
+        
+        # -----------------------------------------------------
+        # FINALIZAR
+        # -----------------------------------------------------
+
+        if action.tool_name == "finalizar":
+
+            observation = {
+                "status": "finished",
+                "tool": "finalizar",
+                "message": action.reason_summary,
+            }
+
+            state.add_step(
+                action=action.model_dump(),
+                observation=observation,
+            )
+
+            state.mark_finished(
+                action.reason_summary
+            )
+
+            react_trace.append(
+                {
+                    "iteration": iteration,
+
+                    "reason_action": {
+                        **action.model_dump(),
+                        "llm_metadata": (
+                            action_metadata
+                        ),
+                    },
+
+                    "validation": {
+                        "status": (
+                            validation_status
+                        ),
+                        "message": (
+                            validation_message
+                        ),
+                    },
+
+                    "act": {
+                        "tool_name": "finalizar",
+                        "tool_execution_time_ms": 0.0,
+                    },
+
+                    "observe": observation,
+                }
+            )
+
+            break
+
+        # -----------------------------------------------------
+        # RESPONDER SIN TOOL
+        # -----------------------------------------------------
+
+        if (
+            action.tool_name
+            == "responder_sin_herramienta"
+        ):
+
+            observation = execute_action(
+                action
+            )
+
+            state.add_step(
+                action=action.model_dump(),
+                observation=observation,
+            )
+
+            state.mark_finished(
+                action.reason_summary
+            )
+
+            react_trace.append(
+                {
+                    "iteration": iteration,
+
+                    "reason_action": {
+                        **action.model_dump(),
+                        "llm_metadata": (
+                            action_metadata
+                        ),
+                    },
+
+                    "validation": {
+                        "status": (
+                            validation_status
+                        ),
+                        "message": (
+                            validation_message
+                        ),
+                    },
+
+                    "act": {
+                        "tool_name": (
+                            action.tool_name
+                        ),
+                        "tool_execution_time_ms": (
+                            0.0
+                        ),
+                    },
+
+                    "observe": observation,
+                }
+            )
+
+            break
+
+        # -----------------------------------------------------
+        # ACT
+        # -----------------------------------------------------
+
+        tool_start = time.perf_counter()
+
+        observation = execute_action(
+            action
+        )
+
+        tool_execution_time_ms = round(
+            (
+                time.perf_counter()
+                - tool_start
+            )
+            * 1000,
+            3,
+        )
+
+        total_tool_execution_time_ms += (
+            tool_execution_time_ms
+        )
+
+        # -----------------------------------------------------
+        # OBSERVE + ACTUALIZAR ESTADO
+        # -----------------------------------------------------
+
+        state.add_step(
+            action=action.model_dump(),
+            observation=observation,
+        )
+
+        react_trace.append(
+            {
+                "iteration": iteration,
+
+                "reason_action": {
+                    **action.model_dump(),
+                    "llm_metadata": (
+                        action_metadata
+                    ),
+                },
+
+                "validation": {
+                    "status": (
+                        validation_status
+                    ),
+                    "message": (
+                        validation_message
+                    ),
+                },
+
+                "act": {
+                    "tool_name": (
+                        action.tool_name
+                    ),
+                    "tool_execution_time_ms": (
+                        tool_execution_time_ms
+                    ),
+                },
+
+                "observe": observation,
+            }
+        )
+
+    # =========================================================
+    # PROTECCIÓN MAX_STEPS
+    # =========================================================
+
+    if (
+        not state.finished
+        and state.iteration >= MAX_STEPS
+    ):
+        state.mark_finished(
+            (
+                f"Se alcanzó el máximo "
+                f"de {MAX_STEPS} iteraciones."
+            )
+        )
+
+    # =========================================================
+    # RESPUESTA FINAL
+    # =========================================================
+
+    final_answer_metadata: dict[str, Any] = {}
+
+    final_system_prompt = load_prompt(
+        "final_answer_prompt.txt"
+    )
+
+    final_user_prompt = build_final_prompt(
+        state=state,
+    )
+
+    try:
+
+        final_llm_result = llm.generate_text(
+            system_prompt=final_system_prompt,
+            user_prompt=final_user_prompt,
+        )
+
+        total_llm_calls += 1
+
+        final_answer = (
+            final_llm_result.output
+        )
+
+        final_answer_time_ms = (
+            final_llm_result.elapsed_ms
+        )
+
+        final_answer_metadata = {
+            "response_id": (
+                final_llm_result.response_id
+            ),
+            "model": (
+                final_llm_result.model
+            ),
+            "elapsed_ms": (
+                final_llm_result.elapsed_ms
+            ),
+            "usage": (
+                final_llm_result.usage
+            ),
+        }
+
+        usage = final_llm_result.usage
+
+        total_input_tokens += usage.get(
+            "input_tokens",
+            0,
+        )
+
+        total_output_tokens += usage.get(
+            "output_tokens",
+            0,
+        )
+
+        total_tokens += usage.get(
+            "total_tokens",
+            0,
+        )
+
+        total_cached_tokens += usage.get(
+            "cached_tokens",
+            0,
+        )
+
+        total_reasoning_tokens += usage.get(
+            "reasoning_tokens",
+            0,
+        )
+
+    except Exception as error:
+
+        final_answer = (
+            "El ciclo ReAct terminó, "
+            "pero no fue posible generar "
+            "la respuesta final."
+        )
+
+        final_answer_time_ms = 0.0
+
+        final_answer_metadata = {
+            "status": "error",
+            "error_type": (
+                type(error).__name__
+            ),
+            "message": str(error),
+            "elapsed_ms": 0.0,
+            "usage": _zero_usage(),
+        }
+
+    # =========================================================
+    # MÉTRICAS
+    # =========================================================
+
+    total_time_ms = round(
+        (
+            time.perf_counter()
+            - total_start
+        )
+        * 1000,
+        3,
+    )
+
     ended_at = now_iso()
 
-    action_usage = action_metadata.get("usage", {})
-    final_usage = final_answer_metadata.get("usage", {})
+    metrics = {
+        "total_time_ms": (
+            total_time_ms
+        ),
 
-    total_input_tokens = (
-        action_usage.get("input_tokens", 0)
-        + final_usage.get("input_tokens", 0)
-    )
-    total_output_tokens = (
-        action_usage.get("output_tokens", 0)
-        + final_usage.get("output_tokens", 0)
-    )
-    total_tokens = (
-        action_usage.get("total_tokens", 0)
-        + final_usage.get("total_tokens", 0)
-    )
-    total_cached_tokens = (
-        action_usage.get("cached_tokens", 0)
-        + final_usage.get("cached_tokens", 0)
-    )
-    total_reasoning_tokens = (
-        action_usage.get("reasoning_tokens", 0)
-        + final_usage.get("reasoning_tokens", 0)
-    )
+        "iterations": (
+            state.iteration
+        ),
 
-    output_image_id = observation.get("output_image_id")
+        "max_steps": (
+            MAX_STEPS
+        ),
+
+        "llm_calls": (
+            total_llm_calls
+        ),
+
+        "action_selection_time_ms": round(
+            total_action_selection_time_ms,
+            3,
+        ),
+
+        "tool_execution_time_ms": round(
+            total_tool_execution_time_ms,
+            3,
+        ),
+
+        "final_answer_time_ms": (
+            final_answer_time_ms
+        ),
+
+        "tokens": {
+            "input_tokens": (
+                total_input_tokens
+            ),
+
+            "output_tokens": (
+                total_output_tokens
+            ),
+
+            "total_tokens": (
+                total_tokens
+            ),
+
+            "cached_tokens": (
+                total_cached_tokens
+            ),
+
+            "reasoning_tokens": (
+                total_reasoning_tokens
+            ),
+        },
+    }
+
+    # =========================================================
+    # LOG DETALLADO
+    # =========================================================
 
     run_detail = {
         "request_id": request_id,
+
         "started_at": started_at,
+
         "ended_at": ended_at,
+
         "user_input": user_input,
-        "routing": {
-            "strategy": routing_strategy,
-            "routing_time_ms": routing_time_ms,
-            "llm_calls": llm_calls,
-        },
-        "react_trace": {
-            "reason": {
-                "selected_tool": action.tool_name,
-                "image_id": action.image_id,
-                "rotation_degrees": action.rotation_degrees,
-                "reason_summary": action.reason_summary,
-                "llm_metadata": action_metadata,
-            },
-            "validation": {
-                "status": validation_status,
-                "message": validation_message,
-            },
-            "act": {
-                "tool_name": action.tool_name,
-                "tool_execution_time_ms": tool_execution_time_ms,
-            },
-            "observe": observation,
-            "final_answer": {
-                "text": final_answer,
-                "llm_metadata": final_answer_metadata,
-            },
-        },
-        "metrics": {
-            "total_time_ms": total_time_ms,
-            "routing_time_ms": routing_time_ms,
-            "action_selection_time_ms": action_metadata.get(
-                "elapsed_ms",
-                0.0,
+
+        "initial_image_id": (
+            current_image_id
+        ),
+
+        "final_image_id": (
+            state.current_image_id
+        ),
+
+        "state": (
+            state.model_dump()
+        ),
+
+        "react_trace": (
+            react_trace
+        ),
+
+        "final_answer": {
+            "text": (
+                final_answer
             ),
-            "tool_execution_time_ms": tool_execution_time_ms,
-            "final_answer_time_ms": final_answer_time_ms,
-            "llm_calls": llm_calls,
-            "tokens": {
-                "input_tokens": total_input_tokens,
-                "output_tokens": total_output_tokens,
-                "total_tokens": total_tokens,
-                "cached_tokens": total_cached_tokens,
-                "reasoning_tokens": total_reasoning_tokens,
-            },
+
+            "llm_metadata": (
+                final_answer_metadata
+            ),
         },
+
+        "metrics": metrics,
     }
 
-    detail_path = save_run_detail(request_id, run_detail)
+    detail_path = save_run_detail(
+        request_id,
+        run_detail,
+    )
+
+    # =========================================================
+    # LOG RESUMIDO
+    # =========================================================
 
     summary_log = {
         "request_id": request_id,
+
         "timestamp": started_at,
+
         "user_input": user_input,
-        "image_id": action.image_id,
-        "output_image_id": output_image_id,
-        "rotation_degrees": action.rotation_degrees,
-        "routing_strategy": routing_strategy,
-        "llm_calls": llm_calls,
-        "selected_tool": action.tool_name,
-        "status": observation.get("status"),
-        "error_type": observation.get("error_type"),
-        "total_time_ms": total_time_ms,
-        "routing_time_ms": routing_time_ms,
-        "action_selection_time_ms": action_metadata.get(
-            "elapsed_ms",
-            0.0,
+
+        "initial_image_id": (
+            current_image_id
         ),
-        "tool_execution_time_ms": tool_execution_time_ms,
-        "final_answer_time_ms": final_answer_time_ms,
-        "input_tokens": total_input_tokens,
-        "output_tokens": total_output_tokens,
-        "total_tokens": total_tokens,
-        "cached_tokens": total_cached_tokens,
-        "reasoning_tokens": total_reasoning_tokens,
-        "detail_log_path": str(detail_path),
+
+        "final_image_id": (
+            state.current_image_id
+        ),
+
+        "iterations": (
+            state.iteration
+        ),
+
+        "stop_reason": (
+            state.stop_reason
+        ),
+
+        "llm_calls": (
+            total_llm_calls
+        ),
+
+        "total_time_ms": (
+            total_time_ms
+        ),
+
+        "action_selection_time_ms": round(
+            total_action_selection_time_ms,
+            3,
+        ),
+
+        "tool_execution_time_ms": round(
+            total_tool_execution_time_ms,
+            3,
+        ),
+
+        "final_answer_time_ms": (
+            final_answer_time_ms
+        ),
+
+        "input_tokens": (
+            total_input_tokens
+        ),
+
+        "output_tokens": (
+            total_output_tokens
+        ),
+
+        "total_tokens": (
+            total_tokens
+        ),
+
+        "cached_tokens": (
+            total_cached_tokens
+        ),
+
+        "reasoning_tokens": (
+            total_reasoning_tokens
+        ),
+
+        "detail_log_path": (
+            str(detail_path)
+        ),
     }
 
-    append_summary_log(summary_log)
+    append_summary_log(
+        summary_log
+    )
+
+    # =========================================================
+    # RESULTADO
+    # =========================================================
 
     return {
         "request_id": request_id,
+
         "user_input": user_input,
-        "routing": run_detail["routing"],
-        "action": action.model_dump(),
-        "observation": observation,
-        "metrics": run_detail["metrics"],
+
+        "state": state.model_dump(),
+
+        "react_trace": react_trace,
+
+        "metrics": metrics,
+
         "final_answer": final_answer,
-        "log_path": str(detail_path),
+
+        "log_path": str(
+            detail_path
+        ),
     }
 
 
 def main() -> None:
     print("=== Agente ReAct de imágenes ===")
     print("Usa /imagen nombre.png para seleccionar una imagen.")
+    print("Todas las peticiones se interpretan mediante el LLM.")
     print("Escribe 'salir' para terminar.")
+
     current_image_id = ""
 
     while True:
@@ -939,18 +1361,23 @@ def main() -> None:
             current_image_id=current_image_id,
         )
 
-        output_image_id = result["observation"].get("output_image_id")
-        if output_image_id:
-            current_image_id = output_image_id
-            print(f"\nImagen actualizada: {current_image_id}")
+        final_image_id = (
+    result["state"]
+    .get("current_image_id")
+)
+
+        if final_image_id:
+            current_image_id = final_image_id
+
+            print(
+                f"\nImagen actualizada: "
+                f"{current_image_id}"
+            )
 
         print("\n=== Traza ReAct resumida ===")
         print(
             json.dumps(
-                {
-                    "action": result["action"],
-                    "observation": result["observation"],
-                },
+                result["react_trace"],
                 indent=2,
                 ensure_ascii=False,
             )
