@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 import uuid
 from pathlib import Path
@@ -34,9 +33,10 @@ AllowedToolName = Literal[
 
 class AgentAction(BaseModel):
     """
-    Acción propuesta por el router o por el LLM.
+    Acción seleccionada por el LLM.
 
-    El LLM propone acciones; Python valida y ejecuta.
+    El LLM decide qué acción ejecutar.
+    Python valida los argumentos antes de ejecutar la tool.
     """
 
     tool_name: AllowedToolName
@@ -74,7 +74,10 @@ ACTION_SCHEMA: dict[str, Any] = {
         },
         "reason_summary": {
             "type": "string",
-            "description": "Justificación breve de la herramienta seleccionada.",
+            "description": (
+                "Justificación breve de la acción seleccionada. "
+                "No incluyas razonamiento interno detallado."
+            ),
         },
     },
     "required": [
@@ -100,11 +103,16 @@ def build_action_prompt(
     user_input: str,
     current_image_id: str = "",
 ) -> str:
+    """
+    Construye la entrada para la fase Reason/Action del agente.
+
+    Todas las peticiones llegan al LLM. No existe un router por palabras clave.
+    """
     return f"""
 Solicitud del usuario:
 {user_input}
 
-Imagen disponible:
+Imagen actualmente disponible:
 {current_image_id}
 
 Herramientas disponibles:
@@ -121,24 +129,28 @@ rotar_imagen
 - Rota una imagen y guarda una nueva imagen en outputs/.
 - Requiere image_id.
 - rotation_degrees usa grados horarios.
-- Si no se especifican grados, usa 90.
+- Si el usuario no especifica grados, usa 90.
 
 convertir_blanco_negro
 - Convierte una imagen a escala de grises y la guarda en outputs/.
 - Requiere image_id.
 
 responder_sin_herramienta
-- Utilizar cuando la solicitud no necesite procesar una imagen
-  o cuando falte una imagen requerida.
+- Úsala cuando la solicitud no necesite una tool.
+- Úsala cuando una operación requiera imagen y no exista una imagen disponible.
 
-Selecciona exactamente una herramienta.
+Selecciona exactamente una acción.
 
 Reglas:
+- Toda decisión debe basarse en la solicitud del usuario y el contexto disponible.
 - Nunca inventes un image_id.
-- Usa la imagen proporcionada si existe.
-- Si no hay una imagen y la herramienta la requiere,
+- Si existe una imagen actual y el usuario se refiere a "esta imagen",
+  "la imagen", "esa imagen" o expresiones equivalentes, usa ese image_id.
+- Si el usuario escribe explícitamente un nombre de imagen válido, puedes usarlo.
+- Si no hay una imagen disponible y una tool la requiere,
   selecciona responder_sin_herramienta.
-- Para herramientas distintas de rotar_imagen usa rotation_degrees = 0.
+- Para tools distintas de rotar_imagen usa rotation_degrees = 0.
+- Devuelve únicamente la salida estructurada solicitada.
 """
 
 
@@ -147,6 +159,12 @@ def choose_action(
     user_input: str,
     current_image_id: str = "",
 ) -> tuple[AgentAction, dict[str, Any]]:
+    """
+    Fase Reason/Action.
+
+    El LLM analiza la solicitud y selecciona exactamente una acción
+    mediante salida JSON estructurada.
+    """
     system_prompt = load_prompt("react_system_prompt.txt")
     user_prompt = build_action_prompt(
         user_input=user_input,
@@ -174,7 +192,12 @@ def choose_action(
 
 
 def validate_tool_arguments(action: AgentAction) -> AgentAction:
-    """Valida la acción antes de ejecutar una herramienta de imagen."""
+    """
+    Valida la acción seleccionada por el LLM.
+
+    Esta validación no decide la intención del usuario. Solo impide
+    ejecutar argumentos inválidos o rutas arbitrarias.
+    """
 
     if action.tool_name == "responder_sin_herramienta":
         return AgentAction(
@@ -192,7 +215,7 @@ def validate_tool_arguments(action: AgentAction) -> AgentAction:
             image_id="",
             rotation_degrees=0,
             reason_summary=(
-                "La herramienta requiere una imagen, "
+                "La herramienta seleccionada requiere una imagen, "
                 "pero no se proporcionó un image_id."
             ),
         )
@@ -202,11 +225,15 @@ def validate_tool_arguments(action: AgentAction) -> AgentAction:
             tool_name="responder_sin_herramienta",
             image_id="",
             rotation_degrees=0,
-            reason_summary="El image_id proporcionado no es válido.",
+            reason_summary=(
+                "El image_id seleccionado no es válido. "
+                "Solo se permiten identificadores de imágenes."
+            ),
         )
 
     if action.tool_name == "rotar_imagen":
         degrees = int(action.rotation_degrees) % 360
+
         if degrees == 0:
             degrees = 90
 
@@ -226,6 +253,12 @@ def validate_tool_arguments(action: AgentAction) -> AgentAction:
 
 
 def execute_action(action: AgentAction) -> dict[str, Any]:
+    """
+    Fase Act.
+
+    Ejecuta únicamente la acción validada.
+    """
+
     if action.tool_name == "inspeccionar_imagen":
         return inspeccionar_imagen(image_id=action.image_id)
 
@@ -253,299 +286,29 @@ def build_final_prompt(
     action: AgentAction,
     observation: dict[str, Any],
 ) -> str:
+    """
+    Construye la entrada para la fase de respuesta posterior a Observe.
+    """
+
     return f"""
 Solicitud original del usuario:
 {user_input}
 
-Acción seleccionada por el agente:
+Acción seleccionada:
 {action.model_dump_json(indent=2)}
 
-Observación obtenida desde la herramienta:
+Observación:
 {json.dumps(observation, indent=2, ensure_ascii=False)}
 
-Redacta una respuesta final para el usuario.
+Genera la respuesta final para el usuario.
+
+Reglas:
+- Si se ejecutó una tool, usa la observación y no inventes resultados.
+- Si la tool devolvió error, explica el error de forma clara.
+- Si la acción fue responder_sin_herramienta, responde directamente
+  a la solicitud original cuando sea posible.
+- Sé breve, claro y útil.
 """
-
-
-def extract_image_id_from_text(user_input: str) -> str:
-    """
-    Extrae un nombre de imagen escrito directamente en la petición.
-    """
-    pattern = r"(?i)\b([\w.-]+\.(?:jpg|jpeg|png|bmp|tif|tiff))\b"
-    match = re.search(pattern, user_input)
-
-    if match:
-        return match.group(1)
-
-    return ""
-
-
-def extract_rotation_degrees_from_text(user_input: str) -> int:
-    """
-    Extrae grados indicados explícitamente.
-
-    Si no se especifican, devuelve 90 grados.
-    """
-    match = re.search(
-        r"(-?\d{1,3})\s*(?:grados|grado|°)",
-        user_input.lower(),
-    )
-
-    if not match:
-        return 90
-
-    degrees = int(match.group(1)) % 360
-
-    if degrees == 0:
-        return 90
-
-    return degrees
-
-
-def is_potentially_dangerous_request(user_input: str) -> bool:
-    """Detecta rutas arbitrarias o intentos básicos de path traversal."""
-    text = user_input.strip()
-
-    dangerous_patterns = [
-        "../",
-        "..\\",
-        "/etc/",
-        "C:\\",
-        "C:/",
-        "\\Users\\",
-        "/Users/",
-    ]
-
-    return any(pattern in text for pattern in dangerous_patterns)
-
-
-def _missing_image_action(operation: str) -> tuple[AgentAction, str]:
-    return AgentAction(
-        tool_name="responder_sin_herramienta",
-        image_id="",
-        rotation_degrees=0,
-        reason_summary=(
-            f"La solicitud requiere una imagen para {operation}, "
-            "pero no hay ninguna imagen disponible."
-        ),
-    ), "python_router_missing_image"
-
-
-def try_python_router(
-    user_input: str,
-    current_image_id: str = "",
-) -> tuple[AgentAction | None, str]:
-    """
-    Router híbrido.
-
-    Python resuelve peticiones claras y seguras.
-    El LLM se reserva para solicitudes ambiguas.
-    """
-    text = user_input.lower().strip()
-
-    if text == "":
-        return None, "llm_fallback_empty_input"
-
-    if is_potentially_dangerous_request(user_input):
-        return AgentAction(
-            tool_name="responder_sin_herramienta",
-            image_id="",
-            rotation_degrees=0,
-            reason_summary=(
-                "La solicitud contiene una ruta no permitida. "
-                "Solo se aceptan identificadores de imágenes."
-            ),
-        ), "python_router_security_block"
-
-    explicit_image_id = extract_image_id_from_text(user_input)
-    image_id = explicit_image_id or current_image_id.strip()
-
-    # Rotación se evalúa antes del análisis para evitar ambigüedad.
-    rotate_keywords = [
-        "rota",
-        "rotar",
-        "gira",
-        "girar",
-        "rotación",
-        "rotacion",
-    ]
-
-    if any(keyword in text for keyword in rotate_keywords):
-        if image_id == "":
-            return _missing_image_action("rotarla")
-
-        return AgentAction(
-            tool_name="rotar_imagen",
-            image_id=image_id,
-            rotation_degrees=extract_rotation_degrees_from_text(user_input),
-            reason_summary=(
-                "Python detectó una solicitud clara para rotar una imagen."
-            ),
-        ), "python_router_clear_task"
-
-    bw_keywords = [
-        "blanco y negro",
-        "blanco negro",
-        "escala de grises",
-        "escala de gris",
-        "grayscale",
-    ]
-
-    if any(keyword in text for keyword in bw_keywords):
-        if image_id == "":
-            return _missing_image_action("convertirla a blanco y negro")
-
-        return AgentAction(
-            tool_name="convertir_blanco_negro",
-            image_id=image_id,
-            rotation_degrees=0,
-            reason_summary=(
-                "Python detectó una solicitud clara para convertir "
-                "la imagen a blanco y negro."
-            ),
-        ), "python_router_clear_task"
-
-    inspection_keywords = [
-        "dimensiones",
-        "dimension",
-        "resolución",
-        "resolucion",
-        "tamaño",
-        "tamano",
-        "formato",
-        "metadatos",
-        "ancho",
-        "alto",
-        "modo",
-        "hash",
-        "sha256",
-        "inspecciona",
-        "inspeccionar",
-    ]
-
-    if any(keyword in text for keyword in inspection_keywords):
-        if image_id == "":
-            return _missing_image_action("inspeccionarla")
-
-        return AgentAction(
-            tool_name="inspeccionar_imagen",
-            image_id=image_id,
-            rotation_degrees=0,
-            reason_summary=(
-                "Python detectó una solicitud clara de inspección de imagen."
-            ),
-        ), "python_router_clear_task"
-
-    analysis_keywords = [
-        "analiza",
-        "analizar",
-        "análisis",
-        "analisis",
-        "brillo",
-        "intensidad",
-        "rgb",
-        "canales",
-        "canal rojo",
-        "canal verde",
-        "canal azul",
-        "estadísticas",
-        "estadisticas",
-    ]
-
-    if any(keyword in text for keyword in analysis_keywords):
-        if image_id == "":
-            return _missing_image_action("analizarla")
-
-        return AgentAction(
-            tool_name="analizar_imagen",
-            image_id=image_id,
-            rotation_degrees=0,
-            reason_summary=(
-                "Python detectó una solicitud clara de análisis estadístico "
-                "de imagen."
-            ),
-        ), "python_router_clear_task"
-
-    conceptual_keywords = [
-        "qué es",
-        "que es",
-        "explícame",
-        "explicame",
-        "cómo funciona",
-        "como funciona",
-        "define",
-        "diferencia entre",
-    ]
-
-    if any(keyword in text for keyword in conceptual_keywords):
-        return AgentAction(
-            tool_name="responder_sin_herramienta",
-            image_id="",
-            rotation_degrees=0,
-            reason_summary=(
-                "Python detectó una consulta conceptual "
-                "que no requiere herramientas."
-            ),
-        ), "python_router_conceptual_task"
-
-    return None, "llm_fallback_ambiguous_task"
-
-
-def build_python_final_answer(
-    action: AgentAction,
-    observation: dict[str, Any],
-) -> str:
-    status = observation.get("status")
-
-    if status == "success":
-        if action.tool_name == "inspeccionar_imagen":
-            return (
-                f"Imagen: {observation.get('image_id')}\n"
-                f"Dimensiones: {observation.get('width')} x "
-                f"{observation.get('height')} píxeles\n"
-                f"Formato: {observation.get('format')}\n"
-                f"Modo: {observation.get('mode')}\n"
-                f"Tamaño: {observation.get('file_size_bytes')} bytes\n"
-                f"SHA-256: {observation.get('sha256')}"
-            )
-
-        if action.tool_name == "analizar_imagen":
-            brightness = observation.get("brightness", {})
-            channels = observation.get("channels", {})
-
-            return (
-                f"Análisis de {observation.get('image_id')}:\n\n"
-                f"Brillo promedio: {brightness.get('mean')}\n"
-                f"Desviación de brillo: {brightness.get('std')}\n\n"
-                f"Promedio RGB:\n"
-                f"- Rojo: {channels.get('red_mean')}\n"
-                f"- Verde: {channels.get('green_mean')}\n"
-                f"- Azul: {channels.get('blue_mean')}"
-            )
-
-        if action.tool_name == "rotar_imagen":
-            return (
-                f"La imagen {observation.get('input_image_id')} fue rotada "
-                f"{observation.get('rotation_degrees')} grados en sentido horario.\n"
-                f"Resultado guardado en: {observation.get('output_path')}\n"
-                f"Nueva imagen: {observation.get('output_image_id')}"
-            )
-
-        if action.tool_name == "convertir_blanco_negro":
-            return (
-                f"La imagen {observation.get('input_image_id')} fue convertida "
-                "a escala de grises.\n"
-                f"Resultado guardado en: {observation.get('output_path')}\n"
-                f"Nueva imagen: {observation.get('output_image_id')}"
-            )
-
-    if action.tool_name == "responder_sin_herramienta":
-        return action.reason_summary
-
-    return (
-        "No se pudo completar la solicitud.\n\n"
-        f"Detalle: {observation.get('message', 'Error no especificado.')}"
-    )
 
 
 def _zero_usage() -> dict[str, int]:
@@ -563,12 +326,17 @@ def run_agent(
     current_image_id: str = "",
 ) -> dict[str, Any]:
     """
-    Ejecuta el agente ReAct híbrido.
+    Ejecuta un ciclo ReAct básico de un solo paso:
 
-    - Tarea clara: Python decide, ejecuta y responde sin LLM.
-    - Tarea conceptual: LLM responde sin tool.
-    - Tarea ambigua: LLM selecciona la tool y redacta la respuesta.
+    1. Reason/Action: el LLM interpreta la petición y selecciona una acción.
+    2. Validation: Python valida únicamente los argumentos.
+    3. Act: se ejecuta la tool seleccionada.
+    4. Observe: se captura la respuesta estructurada de la tool.
+    5. Final Answer: el LLM recibe la observación y redacta la respuesta.
+
+    No existe router híbrido ni selección por palabras clave.
     """
+
     request_id = str(uuid.uuid4())
     started_at = now_iso()
     total_start = time.perf_counter()
@@ -577,22 +345,76 @@ def run_agent(
     final_answer_metadata: dict[str, Any] = {}
     validation_status = "success"
     validation_message = ""
-
-    routing_start = time.perf_counter()
-    routed_action, routing_strategy = try_python_router(
-        user_input=user_input,
-        current_image_id=current_image_id,
-    )
-    routing_time_ms = round((time.perf_counter() - routing_start) * 1000, 3)
-
     llm_calls = 0
 
-    if (
-        routed_action is not None
-        and routing_strategy == "python_router_clear_task"
-    ):
-        action = validate_tool_arguments(routed_action)
+    # ------------------------------------------------------------
+    # REASON / ACTION: siempre lo decide el LLM
+    # ------------------------------------------------------------
+    selection_failed = False
 
+    try:
+        llm = LLMClient()
+
+        action, action_metadata = choose_action(
+            llm=llm,
+            user_input=user_input,
+            current_image_id=current_image_id,
+        )
+        llm_calls += 1
+
+        original_action = action.model_dump()
+        action = validate_tool_arguments(action)
+        validated_action = action.model_dump()
+
+        if original_action != validated_action:
+            validation_status = "modified"
+            validation_message = (
+                "La acción propuesta por el LLM fue modificada "
+                "por la validación de argumentos."
+            )
+
+    except ValidationError as error:
+        selection_failed = True
+        action = AgentAction(
+            tool_name="responder_sin_herramienta",
+            image_id="",
+            rotation_degrees=0,
+            reason_summary="La salida del LLM no cumplió el esquema esperado.",
+        )
+        observation = {
+            "status": "error",
+            "tool": "choose_action",
+            "error_type": "ValidationError",
+            "message": str(error),
+        }
+        validation_status = "error"
+        validation_message = str(error)
+        tool_execution_time_ms = 0.0
+
+    except Exception as error:
+        selection_failed = True
+        action = AgentAction(
+            tool_name="responder_sin_herramienta",
+            image_id="",
+            rotation_degrees=0,
+            reason_summary=(
+                "No fue posible seleccionar una acción usando el LLM."
+            ),
+        )
+        observation = {
+            "status": "error",
+            "tool": "choose_action",
+            "error_type": type(error).__name__,
+            "message": str(error),
+        }
+        validation_status = "error"
+        validation_message = str(error)
+        tool_execution_time_ms = 0.0
+
+    # ------------------------------------------------------------
+    # ACT / OBSERVE
+    # ------------------------------------------------------------
+    if not selection_failed:
         tool_start = time.perf_counter()
         observation = execute_action(action)
         tool_execution_time_ms = round(
@@ -600,66 +422,30 @@ def run_agent(
             3,
         )
 
-        final_start = time.perf_counter()
-        final_answer = build_python_final_answer(action, observation)
-        final_answer_time_ms = round(
-            (time.perf_counter() - final_start) * 1000,
-            3,
+    # ------------------------------------------------------------
+    # FINAL ANSWER: segundo paso del LLM
+    # ------------------------------------------------------------
+    if selection_failed:
+        final_answer = (
+            "No fue posible completar la solicitud porque falló "
+            "la selección de la acción mediante el modelo de lenguaje."
         )
-
-    elif (
-        routed_action is not None
-        and routing_strategy in {
-            "python_router_missing_image",
-            "python_router_security_block",
-        }
-    ):
-        action = routed_action
-        observation = {
-            "status": "no_tool_used",
-            "tool": "responder_sin_herramienta",
-            "message": action.reason_summary,
-        }
-        tool_execution_time_ms = 0.0
-
-        final_start = time.perf_counter()
-        final_answer = build_python_final_answer(action, observation)
-        final_answer_time_ms = round(
-            (time.perf_counter() - final_start) * 1000,
-            3,
-        )
-
-    elif (
-        routed_action is not None
-        and routing_strategy == "python_router_conceptual_task"
-    ):
-        action = routed_action
-        observation = {
-            "status": "no_tool_used",
-            "tool": "responder_sin_herramienta",
-            "message": (
-                "La solicitud es conceptual y no requiere ejecutar herramientas."
-            ),
-        }
-        tool_execution_time_ms = 0.0
-
+        final_answer_time_ms = 0.0
+    else:
         final_system_prompt = load_prompt("final_answer_prompt.txt")
-        final_user_prompt = f"""
-Solicitud original del usuario:
-{user_input}
-
-No se ejecutó ninguna herramienta porque la solicitud es conceptual.
-
-Redacta una respuesta clara, breve y útil para el usuario.
-"""
+        final_user_prompt = build_final_prompt(
+            user_input=user_input,
+            action=action,
+            observation=observation,
+        )
 
         try:
-            llm = LLMClient()
             final_llm_result = llm.generate_text(
                 system_prompt=final_system_prompt,
                 user_prompt=final_user_prompt,
             )
             llm_calls += 1
+
             final_answer = final_llm_result.output
             final_answer_time_ms = final_llm_result.elapsed_ms
             final_answer_metadata = {
@@ -668,10 +454,11 @@ Redacta una respuesta clara, breve y útil para el usuario.
                 "elapsed_ms": final_llm_result.elapsed_ms,
                 "usage": final_llm_result.usage,
             }
+
         except Exception as error:
             final_answer = (
-                "La solicitud es conceptual, pero no fue posible generar "
-                "una respuesta con el modelo de lenguaje."
+                "La acción fue procesada, pero no fue posible generar "
+                "la respuesta final con el modelo de lenguaje."
             )
             final_answer_time_ms = 0.0
             final_answer_metadata = {
@@ -682,115 +469,9 @@ Redacta una respuesta clara, breve y útil para el usuario.
                 "usage": _zero_usage(),
             }
 
-    else:
-        selection_failed = False
-        try:
-            llm = LLMClient()
-            action, action_metadata = choose_action(
-                llm=llm,
-                user_input=user_input,
-                current_image_id=current_image_id,
-            )
-            llm_calls += 1
-
-            original_action = action.model_dump()
-            action = validate_tool_arguments(action)
-            validated_action = action.model_dump()
-
-            if original_action != validated_action:
-                validation_status = "modified"
-                validation_message = (
-                    "La acción propuesta por el LLM fue modificada "
-                    "por validación de seguridad."
-                )
-
-        except ValidationError as error:
-            selection_failed = True
-            action = AgentAction(
-                tool_name="responder_sin_herramienta",
-                image_id="",
-                rotation_degrees=0,
-                reason_summary=(
-                    "La salida del LLM no cumplió el esquema esperado."
-                ),
-            )
-            observation = {
-                "status": "error",
-                "tool": "choose_action",
-                "error_type": "ValidationError",
-                "message": str(error),
-            }
-            validation_status = "error"
-            validation_message = str(error)
-            tool_execution_time_ms = 0.0
-
-        except Exception as error:
-            selection_failed = True
-            action = AgentAction(
-                tool_name="responder_sin_herramienta",
-                image_id="",
-                rotation_degrees=0,
-                reason_summary=(
-                    "No fue posible seleccionar una acción usando el LLM."
-                ),
-            )
-            observation = {
-                "status": "error",
-                "tool": "choose_action",
-                "error_type": type(error).__name__,
-                "message": str(error),
-            }
-            validation_status = "error"
-            validation_message = str(error)
-            tool_execution_time_ms = 0.0
-
-        else:
-            tool_start = time.perf_counter()
-            observation = execute_action(action)
-            tool_execution_time_ms = round(
-                (time.perf_counter() - tool_start) * 1000,
-                3,
-            )
-
-        if selection_failed:
-            final_answer = build_python_final_answer(action, observation)
-            final_answer_time_ms = 0.0
-        else:
-            final_system_prompt = load_prompt("final_answer_prompt.txt")
-            final_user_prompt = build_final_prompt(
-                user_input=user_input,
-                action=action,
-                observation=observation,
-            )
-
-            try:
-                final_llm_result = llm.generate_text(
-                    system_prompt=final_system_prompt,
-                    user_prompt=final_user_prompt,
-                )
-                llm_calls += 1
-                final_answer = final_llm_result.output
-                final_answer_time_ms = final_llm_result.elapsed_ms
-                final_answer_metadata = {
-                    "response_id": final_llm_result.response_id,
-                    "model": final_llm_result.model,
-                    "elapsed_ms": final_llm_result.elapsed_ms,
-                    "usage": final_llm_result.usage,
-                }
-            except Exception as error:
-                final_answer = (
-                    "Se ejecutó la acción, pero no fue posible generar "
-                    "la respuesta final con el modelo de lenguaje."
-                )
-                final_answer_time_ms = 0.0
-                final_answer_metadata = {
-                    "status": "error",
-                    "error_type": type(error).__name__,
-                    "message": str(error),
-                    "elapsed_ms": 0.0,
-                    "usage": _zero_usage(),
-                }
-
+    # ------------------------------------------------------------
+    # MÉTRICAS
+    # ------------------------------------------------------------
     total_time_ms = round((time.perf_counter() - total_start) * 1000, 3)
     ended_at = now_iso()
 
@@ -825,13 +506,16 @@ Redacta una respuesta clara, breve y útil para el usuario.
         "started_at": started_at,
         "ended_at": ended_at,
         "user_input": user_input,
-        "routing": {
-            "strategy": routing_strategy,
-            "routing_time_ms": routing_time_ms,
+        "decision": {
+            "strategy": "llm",
             "llm_calls": llm_calls,
+            "action_selection_time_ms": action_metadata.get(
+                "elapsed_ms",
+                0.0,
+            ),
         },
         "react_trace": {
-            "reason": {
+            "reason_action": {
                 "selected_tool": action.tool_name,
                 "image_id": action.image_id,
                 "rotation_degrees": action.rotation_degrees,
@@ -854,7 +538,6 @@ Redacta una respuesta clara, breve y útil para el usuario.
         },
         "metrics": {
             "total_time_ms": total_time_ms,
-            "routing_time_ms": routing_time_ms,
             "action_selection_time_ms": action_metadata.get(
                 "elapsed_ms",
                 0.0,
@@ -881,13 +564,12 @@ Redacta una respuesta clara, breve y útil para el usuario.
         "image_id": action.image_id,
         "output_image_id": output_image_id,
         "rotation_degrees": action.rotation_degrees,
-        "routing_strategy": routing_strategy,
+        "decision_strategy": "llm",
         "llm_calls": llm_calls,
         "selected_tool": action.tool_name,
         "status": observation.get("status"),
         "error_type": observation.get("error_type"),
         "total_time_ms": total_time_ms,
-        "routing_time_ms": routing_time_ms,
         "action_selection_time_ms": action_metadata.get(
             "elapsed_ms",
             0.0,
@@ -907,7 +589,7 @@ Redacta una respuesta clara, breve y útil para el usuario.
     return {
         "request_id": request_id,
         "user_input": user_input,
-        "routing": run_detail["routing"],
+        "decision": run_detail["decision"],
         "action": action.model_dump(),
         "observation": observation,
         "metrics": run_detail["metrics"],
@@ -917,9 +599,11 @@ Redacta una respuesta clara, breve y útil para el usuario.
 
 
 def main() -> None:
-    print("=== Agente ReAct de imágenes ===")
+    print("=== Agente ReAct de imágenes (LLM-only) ===")
     print("Usa /imagen nombre.png para seleccionar una imagen.")
+    print("Todas las peticiones se interpretan mediante el LLM.")
     print("Escribe 'salir' para terminar.")
+
     current_image_id = ""
 
     while True:
