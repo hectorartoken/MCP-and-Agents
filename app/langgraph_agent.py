@@ -31,6 +31,7 @@ from app.llm_client import LLMClient
 from app.tools.image_tools import (
     analizar_imagen,
     convertir_blanco_negro,
+    delete_output_image,
     inspeccionar_imagen,
     rotar_imagen,
 )
@@ -331,10 +332,7 @@ def count_successful_transformations(
         if not observation:
             continue
 
-        if (
-            observation.get("status")
-            != "success"
-        ):
+        if observation.get("status") != "success":
             continue
 
         previous_action = step.get(
@@ -342,10 +340,7 @@ def count_successful_transformations(
             {},
         )
 
-        if (
-            previous_action.get("tool_name")
-            != tool_name
-        ):
+        if previous_action.get("tool_name") != tool_name:
             continue
 
         if tool_name == "rotar_imagen":
@@ -1107,6 +1102,44 @@ def validation_node(
         "observation": None,
     }
 
+def was_generated_in_current_run(
+    history: list[dict[str, Any]],
+    image_id: str,
+) -> bool:
+    """
+    Comprueba si una imagen fue generada
+    durante la ejecución actual del agente.
+
+    Esto permite distinguir:
+    - resultados anteriores que debemos conservar;
+    - imágenes intermedias del run actual.
+    """
+
+    if not image_id:
+        return False
+
+    for step in history:
+
+        observation = step.get(
+            "observation"
+        )
+
+        if not observation:
+            continue
+
+        if observation.get("status") != "success":
+            continue
+
+        if (
+            observation.get(
+                "output_image_id"
+            )
+            == image_id
+        ):
+            return True
+
+    return False
+
 def act_observe_node(
     state: LangGraphState,
 ) -> dict[str, Any]:
@@ -1266,6 +1299,10 @@ def act_observe_node(
     # -------------------------------------------------
     # EJECUTAR TOOL
     # -------------------------------------------------
+    previous_image_id = state.get(
+        "current_image_id",
+        "",
+    )
 
     tool_start = time.perf_counter()
 
@@ -1341,6 +1378,24 @@ def act_observe_node(
         updates["current_image_id"] = (
             output_image_id
         )
+
+        previous_was_generated = (
+            was_generated_in_current_run(
+                history=history,
+                image_id=previous_image_id,
+            )
+        )
+
+        if (previous_was_generated and previous_image_id) != output_image_id:
+
+            deleted = delete_output_image(
+                previous_image_id
+            )
+
+            if deleted:
+                observation[
+                    "deleted_intermediate_image_id"
+                ] = previous_image_id
 
     return updates
 

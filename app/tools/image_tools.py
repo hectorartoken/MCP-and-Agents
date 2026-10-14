@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -95,14 +94,40 @@ def build_output_image_id(
     extension: str | None = None,
 ) -> str:
     """
-    Genera un nombre único para una imagen producida por una tool.
-    """
-    input_path = Path(input_image_id)
-    ext = (extension or input_path.suffix or ".png").lower()
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    unique = uuid4().hex[:8]
+    Genera un identificador corto y legible.
 
-    return f"{input_path.stem}_{operation_suffix}_{timestamp}_{unique}{ext}"
+    Ejemplo:
+        muestra.png
+        -> muestra__rot90_a31f8c.png
+
+        muestra__rot90_a31f8c.png
+        -> muestra__bn_f19c22.png
+
+    El prefijo anterior a '__' identifica
+    la imagen original de la cadena.
+    """
+
+    input_path = Path(input_image_id)
+
+    ext = (
+        extension
+        or input_path.suffix
+        or ".png"
+    ).lower()
+
+    root_stem = (
+        input_path.stem
+        .split("__", 1)[0]
+    )
+
+    unique = uuid4().hex[:6]
+
+    return (
+        f"{root_stem}"
+        f"__{operation_suffix}"
+        f"_{unique}"
+        f"{ext}"
+    )
 
 
 def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
@@ -253,7 +278,7 @@ def rotar_imagen(
 
         output_image_id = build_output_image_id(
             input_image_id=image_id,
-            operation_suffix=f"rotada_{degrees}",
+            operation_suffix=f"rot{degrees}",
         )
         output_path = OUTPUTS_DIR / output_image_id
 
@@ -320,7 +345,7 @@ def convertir_blanco_negro(image_id: str) -> dict[str, Any]:
 
         output_image_id = build_output_image_id(
             input_image_id=image_id,
-            operation_suffix="blanco_negro",
+            operation_suffix="bn",
         )
         output_path = OUTPUTS_DIR / output_image_id
 
@@ -363,3 +388,43 @@ def convertir_blanco_negro(image_id: str) -> dict[str, Any]:
             "message": str(error),
             "image_id": image_id,
         }
+
+def delete_output_image(
+    image_id: str,
+) -> bool:
+    """
+    Elimina una imagen únicamente si existe
+    dentro de outputs/.
+
+    Nunca elimina archivos de uploads/.
+    """
+
+    try:
+        image_id = _validate_image_id(
+            image_id
+        )
+
+        output_path = (
+            OUTPUTS_DIR
+            / image_id
+        ).resolve()
+
+        outputs_root = (
+            OUTPUTS_DIR.resolve()
+        )
+
+        if (
+            outputs_root
+            not in output_path.parents
+        ):
+            return False
+
+        if not output_path.exists():
+            return False
+
+        output_path.unlink()
+
+        return True
+
+    except Exception:
+        return False
