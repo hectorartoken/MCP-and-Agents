@@ -2,25 +2,25 @@ from __future__ import annotations
 
 import operator
 
+from langgraph.graph import MessagesState
+
 from typing import (
     Annotated,
     Any,
-    NotRequired,
-    TypedDict,
+    NotRequired
 )
 
-class LangGraphInput(TypedDict):
+class LangGraphInput(MessagesState):
     """
-    Datos que una aplicación externa necesita
-    proporcionar para iniciar el agente.
-    """
+    Entrada externa del grafo.
 
-    user_input: str
+    Compatible con Agent Chat UI.
+    """
 
     current_image_id: NotRequired[str]
 
 
-class LangGraphState(TypedDict):
+class LangGraphState(MessagesState):
     """
     Estado compartido entre todos los nodos
     del agente LangGraph.

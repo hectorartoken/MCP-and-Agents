@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+import re
 
 import numpy as np
 from PIL import Image, UnidentifiedImageError
@@ -428,3 +429,106 @@ def delete_output_image(
 
     except Exception:
         return False
+
+def save_chat_image(
+    image_data: bytes,
+    mime_type: str | None = None,
+    suggested_filename: str | None = None,
+) -> str:
+    """
+    Guarda una imagen recibida desde el chat
+    dentro de uploads/ y devuelve su image_id.
+
+    Si se proporciona suggested_filename, se usa
+    como base para generar un nombre corto y legible.
+    """
+
+    extension_by_mime = {
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/png": ".png",
+        "image/bmp": ".bmp",
+        "image/tiff": ".tiff",
+        "image/webp": ".webp",
+    }
+
+    suggested_path = (
+        Path(suggested_filename)
+        if suggested_filename
+        else None
+    )
+
+    extension = (
+        suggested_path.suffix.lower()
+        if suggested_path
+        and suggested_path.suffix
+        else extension_by_mime.get(
+            mime_type or "",
+            ".png",
+        )
+    )
+
+    base_name = (
+        _sanitize_filename_stem(
+            suggested_filename
+        )
+        if suggested_filename
+        else "chat"
+    )
+
+    image_id = (
+        f"{base_name}"
+        f"__chat_"
+        f"{uuid4().hex[:6]}"
+        f"{extension}"
+    )
+
+    image_path = (
+        UPLOADS_DIR
+        / image_id
+    )
+
+    image_path.write_bytes(
+        image_data
+    )
+
+    try:
+        with Image.open(
+            image_path
+        ) as image:
+            image.verify()
+
+    except Exception:
+        image_path.unlink(
+            missing_ok=True
+        )
+
+        raise ValueError(
+            "El archivo recibido desde "
+            "el chat no es una imagen válida."
+        )
+
+    return image_id
+
+def _sanitize_filename_stem(
+    filename: str,
+) -> str:
+    """
+    Convierte un nombre de archivo en un stem
+    corto y seguro para usar como image_id.
+    """
+
+    stem = Path(filename).stem.strip()
+
+    if not stem:
+        return "chat"
+
+    stem = re.sub(
+        r"[^a-zA-Z0-9_-]+",
+        "_",
+        stem,
+    )
+
+    stem = stem.strip("_")
+
+    return stem or "chat"

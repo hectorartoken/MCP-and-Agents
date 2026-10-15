@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
+import base64
+
 from langgraph.graph import (
     END,
     START,
@@ -26,6 +28,15 @@ from app.langgraph_state import (
     LangGraphInput,
     LangGraphState,
 )
+
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+)
+
+from langgraph.types import Overwrite
+
 from app.llm_client import LLMClient
 
 from app.tools.image_tools import (
@@ -34,6 +45,7 @@ from app.tools.image_tools import (
     delete_output_image,
     inspeccionar_imagen,
     rotar_imagen,
+    save_chat_image,
 )
 
 PROJECT_ROOT = Path(
@@ -86,6 +98,111 @@ def load_prompt(
         encoding="utf-8"
     )
 
+def get_current_user_input(
+    state: LangGraphState,
+) -> str:
+    """
+    Obtiene el texto del último mensaje
+    enviado por el usuario.
+    """
+
+    messages = state.get(
+        "messages",
+        [],
+    )
+
+    for message in reversed(messages):
+
+        if not isinstance(
+            message,
+            HumanMessage,
+        ):
+            continue
+
+        content = message.content
+
+        if isinstance(content, str):
+            return content.strip()
+
+        if isinstance(content, list):
+
+            text_parts: list[str] = []
+
+            for block in content:
+
+                if not isinstance(
+                    block,
+                    dict,
+                ):
+                    continue
+
+                text = block.get(
+                    "text"
+                )
+
+                if isinstance(
+                    text,
+                    str,
+                ):
+                    text_parts.append(
+                        text
+                    )
+
+            return " ".join(
+                text_parts
+            ).strip()
+
+    return ""
+
+def get_last_user_message(
+    messages: list[BaseMessage],
+) -> str:
+    """
+    Obtiene el texto del último mensaje humano.
+    """
+
+    for message in reversed(messages):
+
+        if not isinstance(
+            message,
+            HumanMessage,
+        ):
+            continue
+
+        content = message.content
+
+        if isinstance(content, str):
+            return content.strip()
+
+        if isinstance(content, list):
+
+            parts: list[str] = []
+
+            for block in content:
+
+                if isinstance(block, str):
+                    parts.append(block)
+
+                elif isinstance(
+                    block,
+                    dict,
+                ):
+
+                    text = block.get(
+                        "text"
+                    )
+
+                    if isinstance(
+                        text,
+                        str,
+                    ):
+                        parts.append(text)
+
+            return " ".join(
+                parts
+            ).strip()
+
+    return ""
 
 def get_completed_operations(
     history: list[dict[str, Any]],
@@ -365,6 +482,327 @@ def count_successful_transformations(
             count += 1
 
     return count
+
+def decode_data_url(
+    data_url: str,
+) -> tuple[bytes, str]:
+    """
+    Convierte:
+
+    data:image/png;base64,...
+
+    en bytes + MIME type.
+    """
+
+    if not data_url.startswith(
+        "data:"
+    ):
+
+        raise ValueError(
+            "La URL recibida no es "
+            "una data URL."
+        )
+
+    header, encoded = (
+        data_url.split(
+            ",",
+            1,
+        )
+    )
+
+    mime_type = (
+        header
+        .split(";", 1)[0]
+        .replace("data:", "")
+    )
+
+    image_data = (
+        base64.b64decode(
+            encoded
+        )
+    )
+
+    return (
+        image_data,
+        mime_type,
+    )
+
+def extract_chat_input(
+    state: LangGraphState,
+) -> tuple[str, str]:
+    """
+    Extrae del último HumanMessage:
+
+    - el texto del usuario
+    - la imagen adjunta, si existe
+
+    Si encuentra una imagen de LangSmith Chat
+    en formato base64, la guarda en uploads/
+    y devuelve su image_id.
+    """
+
+    messages = state.get(
+        "messages",
+        [],
+    )
+
+    for message in reversed(
+        messages
+    ):
+        if not isinstance(
+            message,
+            HumanMessage,
+        ):
+            continue
+
+        text_parts: list[str] = []
+        image_id = ""
+
+        # ---------------------------------
+        # MENSAJE SOLO TEXTO
+        # ---------------------------------
+
+        if isinstance(
+            message.content,
+            str,
+        ):
+            user_input = (
+                message.content.strip()
+            )
+
+            return (
+                user_input,
+                state.get(
+                    "current_image_id",
+                    "",
+                ),
+            )
+
+        # ---------------------------------
+        # MENSAJE MULTIMODAL
+        # ---------------------------------
+
+        content = message.content
+
+        if not isinstance(
+            content,
+            list,
+        ):
+            continue
+
+        for block in content:
+            if not isinstance(
+                block,
+                dict,
+            ):
+                continue
+
+            block_type = block.get(
+                "type"
+            )
+
+            # -----------------------------
+            # BLOQUE DE TEXTO
+            # -----------------------------
+
+            if block_type == "text":
+                text = block.get(
+                    "text",
+                    "",
+                )
+
+                if isinstance(
+                    text,
+                    str,
+                ):
+                    text_parts.append(
+                        text
+                    )
+
+            # -----------------------------
+            # BLOQUE DE IMAGEN
+            # Formato real observado:
+            # {
+            #   "type": "image",
+            #   "data": "...",
+            #   "source_type": "base64",
+            #   "mime_type": "image/jpeg",
+            #   "metadata": {"filename": "..."}
+            # }
+            # -----------------------------
+
+            elif block_type == "image":
+                source_type = block.get(
+                    "source_type",
+                    "",
+                )
+
+                mime_type = block.get(
+                    "mime_type"
+                )
+
+                metadata = block.get(
+                    "metadata",
+                    {}
+                )
+
+                suggested_filename = None
+
+                if isinstance(
+                    metadata,
+                    dict,
+                ):
+                    filename = metadata.get(
+                        "filename"
+                    )
+
+                    if isinstance(
+                        filename,
+                        str,
+                    ) and filename.strip():
+                        suggested_filename = (
+                            filename.strip()
+                        )
+
+                # Caso real de LangSmith Chat:
+                # source_type = "base64"
+                # data = "<base64>"
+                if source_type == "base64":
+                    encoded_data = block.get(
+                        "data"
+                    )
+
+                    if isinstance(
+                        encoded_data,
+                        str,
+                    ) and encoded_data.strip():
+
+                        image_data = (
+                            base64.b64decode(
+                                encoded_data
+                            )
+                        )
+
+                        image_id = (
+                            save_chat_image(
+                                image_data=(
+                                    image_data
+                                ),
+                                mime_type=(
+                                    mime_type
+                                ),
+                                suggested_filename=(
+                                    suggested_filename
+                                ),
+                            )
+                        )
+
+                # Compatibilidad adicional
+                # si en otro entorno aparece
+                # base64 en otra llave.
+                elif isinstance(
+                    block.get("base64"),
+                    str,
+                ):
+                    image_data = (
+                        base64.b64decode(
+                            block["base64"]
+                        )
+                    )
+
+                    image_id = (
+                        save_chat_image(
+                            image_data=(
+                                image_data
+                            ),
+                            mime_type=(
+                                mime_type
+                            ),
+                            suggested_filename=(
+                                suggested_filename
+                            ),
+                        )
+                    )
+
+        user_input = " ".join(
+            text_parts
+        ).strip()
+
+        if (
+            not user_input
+            and image_id
+        ):
+            user_input = (
+                "Analiza la imagen adjunta."
+            )
+
+        if not image_id:
+            image_id = state.get(
+                "current_image_id",
+                "",
+            )
+
+        return (
+            user_input,
+            image_id,
+        )
+
+    return (
+        "",
+        state.get(
+            "current_image_id",
+            "",
+        ),
+    )
+
+def prepare_turn_node(
+    state: LangGraphState,
+) -> dict[str, Any]:
+    """
+    Prepara el turno actual a partir del último
+    HumanMessage del chat.
+    """
+
+    (
+        user_input,
+        current_image_id,
+    ) = extract_chat_input(
+        state
+    )
+
+    if not user_input:
+        raise ValueError(
+            "No se encontró una solicitud "
+            "válida en el mensaje."
+        )
+
+    return {
+        "user_input": user_input,
+
+        "current_image_id": current_image_id,
+
+        "iteration": 0,
+
+        "action": None,
+
+        "action_metadata": None,
+
+        "validation_status": "not_started",
+
+        "validation_message": "",
+
+        "observation": None,
+
+        "finished": False,
+
+        "stop_reason": "",
+
+        "final_answer": "",
+
+        "final_answer_metadata": None,
+
+        "final_answer_time_ms": 0.0,
+    }
 
 def reason_action_node(
     state: LangGraphState,
@@ -1513,6 +1951,14 @@ def final_answer_node(
                 llm_result.output
             ),
 
+            "messages": [
+                AIMessage(
+                    content=(
+                        llm_result.output
+                    )
+                )
+            ],
+
             "final_answer_metadata": {
                 "response_id": (
                     llm_result.response_id
@@ -1746,12 +2192,22 @@ def build_langgraph_agent():
         final_answer_node,
     )
 
+    builder.add_node(
+        "prepare_turn",
+        prepare_turn_node,
+    )
+
     # ----------------------------
     # INICIO
     # ----------------------------
 
     builder.add_edge(
         START,
+        "prepare_turn",
+    )
+
+    builder.add_edge(
+        "prepare_turn",
         "reason_action",
     )
 
@@ -1823,10 +2279,22 @@ def run_langgraph_agent(
 
     try:
 
+        graph_input: LangGraphInput = {
+            "messages": [
+                HumanMessage(
+                    content=user_input
+                )
+            ],
+        }
+
+        if current_image_id:
+            graph_input[
+                "current_image_id"
+            ] = current_image_id
+
         final_state = (
             langgraph_agent.invoke(
-                initial_state,
-
+                graph_input,
                 {
                     "recursion_limit": (
                         GRAPH_RECURSION_LIMIT
@@ -1834,11 +2302,6 @@ def run_langgraph_agent(
                 },
             )
         )
-
-        graph_input: LangGraphInput = {
-            "user_input": user_input,
-            "current_image_id": current_image_id,
-        }
 
     except GraphRecursionError as error:
 
