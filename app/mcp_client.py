@@ -1,53 +1,79 @@
+"""
+Cliente MCP utilizado por el agente LangGraph.
+
+Este módulo encapsula completamente la comunicación
+con el servidor MCP. El agente no necesita conocer
+el transporte ni detalles del protocolo.
+"""
+
 from __future__ import annotations
 
-import asyncio
-import json
-import sys
-from pathlib import Path
 from typing import Any
 
+import mcp.types as types
 from mcp import Client
-from mcp.client.stdio import StdioServerParameters
 
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-
-
-def create_server_parameters() -> StdioServerParameters:
-    """
-    Configuración necesaria para que el cliente MCP
-    inicie nuestro servidor como subprocess.
-    """
-
-    return StdioServerParameters(
-        command=sys.executable,
-        args=[
-            "-m",
-            "app.mcp_server",
-        ],
-        cwd=str(PROJECT_ROOT),
-    )
+from app.mcp_config import (
+    MCP_SERVER_URL,
+)
 
 
 async def list_tools() -> list[dict[str, Any]]:
     """
-    Obtiene las tools disponibles en el servidor MCP.
+    Obtiene las herramientas publicadas
+    por el servidor MCP.
     """
 
-    server_params = create_server_parameters()
-
-    async with Client(server_params) as client:
+    async with Client(
+        MCP_SERVER_URL
+    ) as client:
 
         result = await client.list_tools()
 
         return [
             {
                 "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
+                "description": (
+                    tool.description
+                ),
+                "input_schema": (
+                    tool.input_schema
+                ),
             }
             for tool in result.tools
         ]
+
+def extract_exception_details(
+    error: BaseException,
+) -> list[str]:
+    """
+    Extrae las excepciones internas de un
+    ExceptionGroup de forma recursiva.
+    """
+
+    if isinstance(
+        error,
+        BaseExceptionGroup,
+    ):
+
+        details: list[str] = []
+
+        for sub_error in error.exceptions:
+
+            details.extend(
+                extract_exception_details(
+                    sub_error
+                )
+            )
+
+        return details
+
+    return [
+        (
+            f"{type(error).__name__}: "
+            f"{error}"
+        )
+    ]
 
 
 async def call_tool(
@@ -55,65 +81,127 @@ async def call_tool(
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
     """
-    Ejecuta una tool del servidor MCP.
+    Ejecuta una herramienta del servidor MCP.
+
+    Los errores producidos durante call_tool()
+    se capturan dentro del contexto del cliente
+    para evitar que AnyIO los envuelva
+    innecesariamente en ExceptionGroup.
     """
 
-    server_params = create_server_parameters()
+    try:
 
-    async with Client(server_params) as client:
+        async with Client(
+            MCP_SERVER_URL
+        ) as client:
 
-        result = await client.call_tool(
-            tool_name,
-            arguments,
-        )
+            try:
 
-        if result.is_error:
+                result = await client.call_tool(
+                    tool_name,
+                    arguments,
+                )
 
-            messages = []
+            except Exception as error:
 
-            for content in result.content:
-                text = getattr(content, "text", None)
+                return {
+                    "status": "error",
+                    "tool": tool_name,
+                    "error_type": (
+                        type(error).__name__
+                    ),
+                    "message": str(error),
+                }
 
-                if text:
-                    messages.append(text)
+            # ---------------------------------
+            # TOOL DEVOLVIÓ ERROR MCP
+            # ---------------------------------
+
+            if result.is_error:
+
+                messages: list[str] = []
+
+                for block in result.content:
+
+                    if isinstance(
+                        block,
+                        types.TextContent,
+                    ):
+                        messages.append(
+                            block.text
+                        )
+
+                return {
+                    "status": "error",
+                    "tool": tool_name,
+                    "error_type": (
+                        "MCPToolError"
+                    ),
+                    "message": (
+                        "\n".join(messages)
+                        or (
+                            "La herramienta MCP "
+                            "devolvió un error."
+                        )
+                    ),
+                }
+
+            # ---------------------------------
+            # RESULTADO ESTRUCTURADO
+            # ---------------------------------
+
+            if (
+                result.structured_content
+                is not None
+            ):
+
+                return dict(
+                    result.structured_content
+                )
+
+            # ---------------------------------
+            # FALLBACK DE TEXTO
+            # ---------------------------------
+
+            text_parts: list[str] = []
+
+            for block in result.content:
+
+                if isinstance(
+                    block,
+                    types.TextContent,
+                ):
+                    text_parts.append(
+                        block.text
+                    )
 
             return {
-                "status": "error",
+                "status": "success",
                 "tool": tool_name,
-                "error_type": "MCPToolError",
-                "message": "\n".join(messages)
-                or "La tool MCP devolvió un error.",
+                "message": (
+                    "\n".join(text_parts)
+                    or (
+                        "La herramienta MCP fue "
+                        "ejecutada correctamente."
+                    )
+                ),
             }
 
-        if result.structured_content is not None:
-            return dict(result.structured_content)
+    except Exception as error:
+
+        details = (
+            extract_exception_details(
+                error
+            )
+        )
 
         return {
-            "status": "success",
+            "status": "error",
             "tool": tool_name,
-            "message": "La herramienta fue ejecutada correctamente.",
+            "error_type": (
+                "MCPConnectionError"
+            ),
+            "message": (
+                " | ".join(details)
+            ),
         }
-
-
-async def main() -> None:
-
-    print("=== Cliente MCP ===")
-
-    result = await call_tool(
-        tool_name="analizar_imagen",
-        arguments={
-            "image_id": "muestra_01.jpg",
-        },
-    )
-
-    print(
-        json.dumps(
-            result,
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
-
-
-if __name__ == "__main__":
-    asyncio.run(main())

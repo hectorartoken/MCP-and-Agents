@@ -28,12 +28,14 @@ from app.langgraph_prompts import (
     load_prompt,
 )
 from app.langgraph_state import LangGraphState
+
 from app.langgraph_tools import (
     TRANSFORMATION_TOOLS,
     count_successful_transformations,
-    execute_image_action,
+    execute_mcp_action,
     was_generated_in_current_run,
 )
+
 from app.llm_client import LLMClient
 from app.tools.image_tools import delete_output_image
 
@@ -454,7 +456,7 @@ def validation_node(
 
     if (
         "/" in image_id
-        or "\" in image_id
+        or '\\' in image_id
         or ".." in image_id
     ):
         return _validation_failure(
@@ -529,7 +531,7 @@ def validation_node(
     }
 
 
-def act_observe_node(
+async def act_observe_node(
     state: LangGraphState,
 ) -> dict[str, Any]:
     """Ejecuta la acción validada y registra la observación."""
@@ -655,7 +657,7 @@ def act_observe_node(
     tool_start = time.perf_counter()
 
     try:
-        observation = execute_image_action(
+        observation = await execute_mcp_action(
             action
         )
     except Exception as error:

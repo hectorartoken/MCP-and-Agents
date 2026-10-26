@@ -5,11 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from app.agent_contracts import AgentAction
-from app.tools.image_tools import (
-    analizar_imagen,
-    convertir_blanco_negro,
-    inspeccionar_imagen,
-    rotar_imagen,
+from app.mcp_client import (
+    call_tool,
 )
 
 
@@ -18,35 +15,75 @@ TRANSFORMATION_TOOLS = {
     "convertir_blanco_negro",
 }
 
+async def execute_mcp_action(
+    action: AgentAction,
+) -> dict[str, Any]:
+    """
+    Ejecuta una AgentAction mediante el
+    servidor MCP.
 
-def execute_image_action(action: AgentAction) -> dict[str, Any]:
-    """Despacha una acción validada hacia la image tool correspondiente.
+    LangGraph decide qué hacer.
 
-    Esta función no interpreta lenguaje natural y no decide qué tool utilizar.
-    Su única responsabilidad es ejecutar la acción ya seleccionada y validada.
+    MCP decide cómo acceder y ejecutar
+    la herramienta correspondiente.
     """
 
-    if action.tool_name == "inspeccionar_imagen":
-        return inspeccionar_imagen(image_id=action.image_id)
-
-    if action.tool_name == "analizar_imagen":
-        return analizar_imagen(image_id=action.image_id)
-
-    if action.tool_name == "rotar_imagen":
-        return rotar_imagen(
-            image_id=action.image_id,
-            rotation_degrees=action.rotation_degrees,
+    arguments = (
+        build_mcp_arguments(
+            action
         )
+    )
 
-    if action.tool_name == "convertir_blanco_negro":
-        return convertir_blanco_negro(image_id=action.image_id)
+    return await call_tool(
+        tool_name=action.tool_name,
+        arguments=arguments,
+    )
 
-    return {
-        "status": "error",
-        "tool": "execute_image_action",
-        "error_type": "UnsupportedActionError",
-        "message": f"La acción {action.tool_name!r} no debe ejecutarse como tool.",
-    }
+def build_mcp_arguments(
+    action: AgentAction,
+) -> dict[str, Any]:
+    """
+    Traduce el contrato interno AgentAction
+    a los argumentos requeridos por una
+    herramienta MCP.
+
+    Esta función constituye la frontera entre
+    el agente y el protocolo MCP.
+    """
+
+    if action.tool_name in {
+        "inspeccionar_imagen",
+        "analizar_imagen",
+        "convertir_blanco_negro",
+    }:
+
+        return {
+            "image_id": (
+                action.image_id
+            ),
+        }
+
+    if (
+        action.tool_name
+        == "rotar_imagen"
+    ):
+
+        return {
+            "image_id": (
+                action.image_id
+            ),
+
+            "rotation_degrees": (
+                action.rotation_degrees
+            ),
+        }
+
+    raise ValueError(
+        "La acción "
+        f"{action.tool_name!r} "
+        "no corresponde a una "
+        "herramienta MCP ejecutable."
+    )
 
 
 def count_successful_transformations(

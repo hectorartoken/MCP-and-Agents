@@ -1,49 +1,78 @@
-from __future__ import annotations
+"""
+Servidor MCP del proyecto.
 
-from typing import Any
+Su responsabilidad es exclusivamente:
+
+1. crear la instancia MCPServer;
+2. registrar las herramientas disponibles;
+3. iniciar el transporte cuando se ejecuta directamente.
+"""
+
+from __future__ import annotations
 
 from mcp.server import MCPServer
 
-from app.tools.image_tools import (
-    analizar_imagen as analizar_imagen_local,
-    convertir_blanco_negro as convertir_blanco_negro_local,
-    inspeccionar_imagen as inspeccionar_imagen_local,
-    rotar_imagen as rotar_imagen_local,
+from app.mcp_registry import (
+    register_mcp_tools,
+)
+
+from app.mcp_config import (
+    MCP_HOST,
+    MCP_PORT,
 )
 
 
-mcp = MCPServer("Trypanosoma Image Analysis MCP")
+SERVER_NAME = (
+    "MCP tools CV"
+)
+
+SERVER_TITLE = (
+    "Analisis de imágenes"
+)
+
+SERVER_DESCRIPTION = (
+    "Servidor MCP para exponer herramientas "
+    "de procesamiento y visión computacional "
+    "aplicadas a imágenes microscópicas."
+)
+
+SERVER_INSTRUCTIONS = """
+Este servidor proporciona herramientas para trabajar
+con imágenes mediante un identificador image_id.
+
+Las herramientas pueden inspeccionar, analizar y
+transformar imágenes.
+
+Las transformaciones pueden generar output_image_id.
+Cuando una herramienta devuelva output_image_id,
+ese identificador puede utilizarse como entrada de
+una operación posterior.
+
+El servidor está diseñado para incorporar posteriormente
+herramientas de visión computacional para detección,
+segmentación y conteo de Trypanosoma cruzi.
+""".strip()
 
 
-@mcp.tool()
-def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
-    """Obtiene dimensiones, formato, modo, tamaño y SHA-256."""
-    return inspeccionar_imagen_local(image_id=image_id)
+mcp = MCPServer(
+    name=SERVER_NAME,
+    title=SERVER_TITLE,
+    description=SERVER_DESCRIPTION,
+    instructions=SERVER_INSTRUCTIONS,
+    version="0.1.0",
+)
 
 
-@mcp.tool()
-def analizar_imagen(image_id: str) -> dict[str, Any]:
-    """Calcula estadísticas básicas de brillo e información RGB."""
-    return analizar_imagen_local(image_id=image_id)
-
-
-@mcp.tool()
-def rotar_imagen(
-    image_id: str,
-    rotation_degrees: int = 90,
-) -> dict[str, Any]:
-    """Rota una imagen y guarda el resultado en outputs/."""
-    return rotar_imagen_local(
-        image_id=image_id,
-        rotation_degrees=rotation_degrees,
-    )
-
-
-@mcp.tool()
-def convertir_blanco_negro(image_id: str) -> dict[str, Any]:
-    """Convierte una imagen a escala de grises y la guarda en outputs/."""
-    return convertir_blanco_negro_local(image_id=image_id)
+register_mcp_tools(
+    mcp
+)
 
 
 if __name__ == "__main__":
-    mcp.run()
+    mcp.run(
+        transport="streamable-http",
+        host=MCP_HOST,
+        port=MCP_PORT,
+        stateless_http=True,
+        json_response=True,
+    )

@@ -1,11 +1,10 @@
-"""Construcción y ejecución del agente ReAct con LangGraph.
+"""Construcción y ejecución del agente con LangGraph usando una estgructura ReAct.
 
 Este archivo contiene únicamente:
 - la topología del StateGraph;
 - la compilación del grafo;
 - una función de conveniencia para ejecutarlo desde Python.
 
-La lógica de nodos, routing, prompts, chat y tools vive en módulos separados.
 """
 
 from __future__ import annotations
@@ -190,7 +189,7 @@ def _build_metrics(
     }
 
 
-def run_langgraph_agent(
+async def run_langgraph_agent(
     user_input: str,
     current_image_id: str = "",
 ) -> dict[str, Any]:
@@ -216,7 +215,7 @@ def run_langgraph_agent(
         ] = current_image_id
 
     try:
-        final_state = langgraph_agent.invoke(
+        final_state = langgraph_agent.ainvoke(
             graph_input,
             {
                 "recursion_limit": (
