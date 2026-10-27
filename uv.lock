@@ -2285,6 +2285,7 @@ dependencies = [
     { name = "pillow" },
     { name = "pydantic" },
     { name = "python-dotenv" },
+    { name = "starlette" },
     { name = "ultralytics" },
 ]
 
@@ -2303,6 +2304,7 @@ requires-dist = [
     { name = "pillow", specifier = ">=12.3.0" },
     { name = "pydantic", specifier = ">=2.13.5" },
     { name = "python-dotenv", specifier = ">=1.2.3" },
+    { name = "starlette", specifier = ">=1.6.0" },
     { name = "ultralytics", specifier = ">=8.4.189" },
 ]
 

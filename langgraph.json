@@ -8,5 +8,8 @@
             "description": "Agente ReAct para la orquestación de herramientas de procesamiento de imágenes."
         }
     },
-    "env": ".env"
+    "env": ".env",
+    "http": {
+        "app": "./app/web_app.py:app"
+    }
 }

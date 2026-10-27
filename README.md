@@ -1,5 +1,11 @@
 # Ejecutar agente LangGraph con LangSmith
 
+## Interfaz web React
+
+El proyecto incluye una interfaz con chat, carga de imágenes, resultados de detección y actividad de herramientas. Utiliza el mismo Agent Server y grafo de LangSmith Studio.
+
+Consulta [frontend/README.md](frontend/README.md) para instalarla y ejecutarla. Después de compilar el frontend y arrancar MCP y `langgraph dev`, está disponible en **http://127.0.0.1:2024/ui/**.
+
 Este proyecto utiliza **LangGraph** para implementar un agente basado en estados y nodos, y **LangSmith Studio** para visualizar, depurar y analizar la ejecución del grafo.
 
 La ejecución local se realiza mediante:
