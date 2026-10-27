@@ -107,6 +107,9 @@ Solicitud original del usuario:
 Imagen actualmente disponible:
 {state.get("current_image_id") or "Ninguna"}
 
+Directorio de imágenes activo:
+{state.get("workspace_dir") or "Ninguno"}
+
 Iteración:
 {next_iteration}
 
@@ -140,6 +143,27 @@ responder_sin_herramienta
 - Utilizar cuando la solicitud no requiera ninguna herramienta
   o falte información indispensable.
 
+configurar_directorio_imagenes
+- Valida un directorio de imágenes proporcionado explícitamente
+  por el usuario.
+- Requiere directory_path.
+- Nunca inventes una ruta.
+- Solo utilizar cuando el usuario proporcione o solicite cambiar
+  explícitamente el directorio.
+
+listar_imagenes
+- Lista las imágenes disponibles en el directorio activo.
+- Requiere que exista un workspace configurado.
+- No requiere image_id.
+
+detectar_parasitos
+- Ejecuta un modelo YOLO previamente entrenado para detectar
+  Trypanosoma cruzi.
+- Requiere image_id.
+- Requiere un directorio de imágenes activo.
+- Guarda una imagen anotada y metadatos en detections/.
+- El resultado parasite_count indica cuántos objetos fueron detectados.
+
 finalizar
 - Seleccionar únicamente cuando todas las tareas explícitas
   de la solicitud original hayan sido completadas.
@@ -159,6 +183,18 @@ Reglas:
 - Nunca inventes image_id.
 - reason_summary debe ser breve.
 - No incluyas razonamiento interno detallado.
+- Nunca inventes image_id.
+- Nunca inventes directory_path.
+- Si el usuario proporciona un directorio nuevo, utiliza primero
+  configurar_directorio_imagenes.
+- Después de configurar correctamente un directorio, utiliza
+  listar_imagenes solamente cuando sea necesario conocer sus archivos.
+- Para seleccionar una imagen del workspace utiliza exactamente
+  uno de los nombres devueltos por listar_imagenes.
+- Usa detectar_parasitos únicamente cuando el usuario solicite
+  detectar, localizar o identificar parásitos en una imagen.
+- No inventes detecciones; utiliza únicamente parasite_count
+  y detections devueltos por la herramienta.
 """.strip()
 
 
@@ -185,6 +221,9 @@ Solicitud original del usuario:
 
 Imagen final disponible:
 {state.get("current_image_id") or "Ninguna"}
+
+Directorio de imágenes activo:
+{state.get("workspace_dir") or "Ninguno"}
 
 Número de iteraciones ReAct:
 {state.get("iteration", 0)}

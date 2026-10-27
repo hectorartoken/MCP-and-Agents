@@ -192,12 +192,18 @@ def _build_metrics(
 async def run_langgraph_agent(
     user_input: str,
     current_image_id: str = "",
+    workspace_dir: str = "",
 ) -> dict[str, Any]:
     """Ejecuta el mismo grafo usado por LangSmith desde Python.
 
     user_input se convierte en HumanMessage para mantener una única interfaz
     de entrada basada en messages.
     """
+
+    if workspace_dir:
+        graph_input[
+            "workspace_dir"
+        ] = workspace_dir
 
     total_start = time.perf_counter()
 
@@ -215,7 +221,7 @@ async def run_langgraph_agent(
         ] = current_image_id
 
     try:
-        final_state = langgraph_agent.ainvoke(
+        final_state = await langgraph_agent.ainvoke(
             graph_input,
             {
                 "recursion_limit": (

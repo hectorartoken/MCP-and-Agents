@@ -68,6 +68,7 @@ def _fallback_action(
     return AgentAction(
         tool_name="responder_sin_herramienta",
         image_id="",
+        directory_path="",
         rotation_degrees=0,
         target_repetitions=1,
         reason_summary=reason,
@@ -152,6 +153,11 @@ def prepare_turn_node(
     - métricas acumulativas del turno.
     """
 
+    workspace_dir = state.get(
+    "workspace_dir",
+    "",
+)
+
     (
         user_input,
         current_image_id,
@@ -168,6 +174,7 @@ def prepare_turn_node(
     return {
         "user_input": user_input,
         "current_image_id": current_image_id,
+        "workspace_dir": workspace_dir,
         "iteration": 0,
         "history": Overwrite(value=[]),
         "action": None,
@@ -385,6 +392,7 @@ def validation_node(
         action = AgentAction(
             tool_name=action.tool_name,
             image_id="",
+            directory_path="",
             rotation_degrees=0,
             target_repetitions=1,
             reason_summary=(
@@ -437,7 +445,125 @@ def validation_node(
                 )
             ],
         }
+    if (
+        action.tool_name
+        == "configurar_directorio_imagenes"
+    ):
+        directory_path = (
+            action.directory_path.strip()
+        )
 
+        if not directory_path:
+            return _validation_failure(
+                state,
+                message=(
+                    "No se proporcionó un "
+                    "directorio de imágenes."
+                ),
+                error_type=(
+                    "MissingDirectoryPathError"
+                ),
+                reason_summary=(
+                    "La herramienta requiere "
+                    "un directorio explícito."
+                ),
+            )
+
+        normalized_action = AgentAction(
+            tool_name=(
+                "configurar_directorio_imagenes"
+            ),
+            image_id="",
+            directory_path=(
+                directory_path
+            ),
+            rotation_degrees=0,
+            target_repetitions=1,
+            reason_summary=(
+                action.reason_summary
+            ),
+        )
+
+        return {
+            "action": (
+                normalized_action.model_dump()
+            ),
+            "validation_status": "success",
+            "validation_message": "",
+            "observation": None,
+        }
+
+
+    if (
+        action.tool_name
+        == "listar_imagenes"
+    ):
+        workspace_dir = (
+            state.get(
+                "workspace_dir",
+                "",
+            ).strip()
+        )
+
+        if not workspace_dir:
+            return _validation_failure(
+                state,
+                message=(
+                    "No existe un directorio "
+                    "de imágenes activo."
+                ),
+                error_type=(
+                    "MissingWorkspaceError"
+                ),
+                reason_summary=(
+                    "Primero debe configurarse "
+                    "un directorio de imágenes."
+                ),
+            )
+
+        normalized_action = AgentAction(
+            tool_name="listar_imagenes",
+            image_id="",
+            directory_path="",
+            rotation_degrees=0,
+            target_repetitions=1,
+            reason_summary=(
+                action.reason_summary
+            ),
+        )
+
+        return {
+            "action": (
+                normalized_action.model_dump()
+            ),
+            "validation_status": "success",
+            "validation_message": "",
+            "observation": None,
+        }
+
+    if (
+        action.tool_name
+        == "detectar_parasitos"
+        and not state.get(
+            "workspace_dir",
+            "",
+        ).strip()
+    ):
+        return _validation_failure(
+            state,
+            message=(
+                "La detección YOLO requiere "
+                "un directorio de imágenes activo."
+            ),
+            error_type=(
+                "MissingWorkspaceError"
+            ),
+            reason_summary=(
+                "Primero debe configurarse "
+                "un directorio de imágenes."
+            ),
+        )
+    
     image_id = action.image_id.strip()
 
     if not image_id:
@@ -483,6 +609,7 @@ def validation_node(
         normalized_action = AgentAction(
             tool_name="rotar_imagen",
             image_id=image_id,
+            directory_path="",
             rotation_degrees=degrees,
             target_repetitions=(
                 action.target_repetitions
@@ -495,6 +622,7 @@ def validation_node(
         normalized_action = AgentAction(
             tool_name=action.tool_name,
             image_id=image_id,
+            directory_path="",
             rotation_degrees=0,
             target_repetitions=(
                 action.target_repetitions
@@ -658,7 +786,13 @@ async def act_observe_node(
 
     try:
         observation = await execute_mcp_action(
-            action
+            action,
+            workspace_dir=(
+                state.get(
+                    "workspace_dir",
+                    "",
+                )
+            ),
         )
     except Exception as error:
         observation = {
@@ -692,6 +826,32 @@ async def act_observe_node(
             tool_execution_time_ms
         ),
     }
+    
+    if (
+        action.tool_name
+        == "configurar_directorio_imagenes"
+        and observation.get("status")
+        == "success"
+    ):
+        new_workspace = (
+            observation.get(
+                "workspace_dir"
+            )
+        )
+
+        if isinstance(
+            new_workspace,
+            str,
+        ) and new_workspace.strip():
+
+            updates["workspace_dir"] = (
+                new_workspace
+            )
+
+            # Evita conservar accidentalmente
+            # una imagen perteneciente al
+            # workspace anterior.
+            updates["current_image_id"] = ""
 
     output_image_id = observation.get(
         "output_image_id"

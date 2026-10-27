@@ -54,6 +54,19 @@ Herramientas disponibles:
   Utilizar cuando la solicitud no requiere procesar
   una imagen o cuando falta información indispensable.
 
+- configurar_directorio_imagenes:
+  Valida una ruta absoluta proporcionada explícitamente por
+  el usuario y la establece como workspace del agente.
+
+- listar_imagenes:
+  Lista las imágenes existentes en el workspace activo.
+
+- detectar_parasitos:
+  Utiliza los pesos YOLO configurados en el servidor MCP
+  para detectar Trypanosoma cruzi.
+  Devuelve el número de detecciones, bounding boxes,
+  confianza y una imagen anotada guardada en detections/.
+
 - finalizar:
   Indica que todas las acciones necesarias ya fueron
   realizadas y el agente puede generar su respuesta final.
@@ -146,3 +159,11 @@ Reglas:
 - Selecciona exactamente una acción por iteración.
 - reason_summary debe contener una justificación breve
   de la acción, no razonamiento interno detallado.
+- Nunca inventes rutas de directorios.
+- configurar_directorio_imagenes solo puede utilizar una ruta
+  proporcionada explícitamente por el usuario.
+- Si no existe workspace y el usuario desea trabajar con una
+  carpeta local, solicita o utiliza la ruta proporcionada antes
+  de ejecutar herramientas de imagen.
+- Los nombres devueltos por listar_imagenes pueden utilizarse
+  como image_id.

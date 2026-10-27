@@ -16,6 +16,15 @@ from typing import Any
 
 from mcp.server import MCPServer
 
+from app.tools.workspace_tools import (
+    configurar_directorio_imagenes,
+    listar_imagenes,
+)
+
+from app.tools.detection_tools import (
+    detectar_parasitos,
+)
+
 from app.tools.image_tools import (
     analizar_imagen,
     convertir_blanco_negro,
@@ -50,6 +59,42 @@ class MCPToolDefinition:
     name: str
     title: str
     description: str
+
+
+WORKSPACE_TOOLS: tuple[
+    MCPToolDefinition,
+    ...,
+] = (
+    MCPToolDefinition(
+        function=(
+            configurar_directorio_imagenes
+        ),
+        name=(
+            "configurar_directorio_imagenes"
+        ),
+        title=(
+            "Configurar directorio de imágenes"
+        ),
+        description=(
+            "Valida un directorio absoluto "
+            "proporcionado por el usuario "
+            "para utilizarlo como workspace "
+            "de imágenes."
+        ),
+    ),
+
+    MCPToolDefinition(
+        function=listar_imagenes,
+        name="listar_imagenes",
+        title="Listar imágenes",
+        description=(
+            "Lista las imágenes disponibles "
+            "en un workspace previamente "
+            "validado."
+        ),
+    ),
+)
+
 
 
 # =========================================================
@@ -118,7 +163,22 @@ BASIC_IMAGE_TOOLS: tuple[
 COMPUTER_VISION_TOOLS: tuple[
     MCPToolDefinition,
     ...,
-] = ()
+] = (
+    MCPToolDefinition(
+        function=detectar_parasitos,
+        name="detectar_parasitos",
+        title=(
+            "Detectar parásitos"
+        ),
+        description=(
+            "Detecta parásitos Trypanosoma cruzi "
+            "en una imagen mediante un modelo YOLO "
+            "previamente entrenado. Guarda la imagen "
+            "con bounding boxes y los resultados "
+            "estructurados dentro de detections/."
+        ),
+    ),
+)
 
 
 # =========================================================
@@ -129,6 +189,7 @@ MCP_TOOLS: tuple[
     MCPToolDefinition,
     ...,
 ] = (
+    *WORKSPACE_TOOLS,
     *BASIC_IMAGE_TOOLS,
     *COMPUTER_VISION_TOOLS,
 )

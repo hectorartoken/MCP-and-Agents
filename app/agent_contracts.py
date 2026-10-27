@@ -6,10 +6,13 @@ from pydantic import BaseModel, Field
 
 
 AllowedActionName = Literal[
+    "configurar_directorio_imagenes",
+    "listar_imagenes",
     "inspeccionar_imagen",
     "analizar_imagen",
     "rotar_imagen",
     "convertir_blanco_negro",
+    "detectar_parasitos",
     "responder_sin_herramienta",
     "finalizar",
 ]
@@ -27,6 +30,8 @@ class AgentAction(BaseModel):
 
     rotation_degrees: int = 0
 
+    directory_path: str = ""
+
     target_repetitions: int = Field(
         default=1,
         ge=1,
@@ -42,21 +47,35 @@ ACTION_SCHEMA: dict[str, Any] = {
         "tool_name": {
             "type": "string",
             "enum": [
+                "configurar_directorio_imagenes",
+                "listar_imagenes",
                 "inspeccionar_imagen",
                 "analizar_imagen",
                 "rotar_imagen",
                 "convertir_blanco_negro",
+                "detectar_parasitos",
                 "responder_sin_herramienta",
                 "finalizar",
             ],
         },
 
+        "directory_path": {
+            "type": "string",
+            "description": (
+                "Ruta absoluta del directorio "
+                "proporcionado explícitamente por "
+                "el usuario. Cadena vacía cuando "
+                "no aplique."
+            ),
+        },
+        
         "image_id": {
             "type": "string",
             "description": (
-                "Identificador de la imagen dentro "
-                "de uploads/ u outputs/. "
-                "Cadena vacía cuando no aplique."
+                "Nombre de archivo de una imagen "
+                "disponible en el workspace, outputs "
+                "o como imagen adjunta. "
+                "No debe contener una ruta."
             ),
         },
 
@@ -91,6 +110,7 @@ ACTION_SCHEMA: dict[str, Any] = {
     "required": [
         "tool_name",
         "image_id",
+        "directory_path",
         "rotation_degrees",
         "target_repetitions",
         "reason_summary",

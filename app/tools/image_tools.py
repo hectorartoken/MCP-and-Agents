@@ -6,6 +6,11 @@ from typing import Any
 from uuid import uuid4
 import re
 
+from app.tools.workspace_tools import (
+    ALLOWED_IMAGE_EXTENSIONS,
+    resolve_workspace_directory,
+)
+
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 
@@ -19,14 +24,9 @@ UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-ALLOWED_EXTENSIONS = {
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".bmp",
-    ".tif",
-    ".tiff",
-}
+ALLOWED_EXTENSIONS = (
+    ALLOWED_IMAGE_EXTENSIONS
+)
 
 
 def _validate_image_id(image_id: str) -> str:
@@ -48,34 +48,105 @@ def _validate_image_id(image_id: str) -> str:
     return image_id
 
 
-def get_safe_image_path(image_id: str) -> Path:
+def get_safe_image_path(
+    image_id: str,
+    workspace_dir: str = "",
+) -> Path:
     """
-    Busca una imagen de forma segura primero en uploads/ y luego en outputs/.
+    Resuelve un image_id de forma segura.
 
-    Esto permite encadenar operaciones sobre imágenes ya generadas.
+    Orden de búsqueda:
+
+    1. workspace proporcionado por el usuario;
+    2. outputs/ del proyecto;
+    3. uploads/ como compatibilidad con imágenes
+       adjuntadas desde LangSmith Chat.
+
+    El usuario nunca puede utilizar image_id para
+    escapar del directorio mediante rutas relativas.
     """
-    image_id = _validate_image_id(image_id)
 
-    upload_path = (UPLOADS_DIR / image_id).resolve()
-    output_path = (OUTPUTS_DIR / image_id).resolve()
+    image_id = _validate_image_id(
+        image_id
+    )
 
-    uploads_root = UPLOADS_DIR.resolve()
-    outputs_root = OUTPUTS_DIR.resolve()
+    output_path = (
+        OUTPUTS_DIR
+        / image_id
+    ).resolve()
 
-    if uploads_root not in upload_path.parents or upload_path == uploads_root:
-        raise ValueError("Ruta no permitida para uploads/.")
+    outputs_root = (
+        OUTPUTS_DIR.resolve()
+    )
 
-    if outputs_root not in output_path.parents or output_path == outputs_root:
-        raise ValueError("Ruta no permitida para outputs/.")
+    if (
+        outputs_root
+        not in output_path.parents
+    ):
+        raise ValueError(
+            "Ruta no permitida para outputs/."
+        )
 
-    if upload_path.exists():
-        return upload_path
+    if workspace_dir.strip():
+
+        workspace_root = (
+            resolve_workspace_directory(
+                workspace_dir
+            )
+        )
+
+        workspace_path = (
+            workspace_root
+            / image_id
+        ).resolve()
+
+        if (
+            workspace_root
+            not in workspace_path.parents
+        ):
+            raise ValueError(
+                "La imagen está fuera "
+                "del workspace permitido."
+            )
+
+        if workspace_path.exists():
+            return workspace_path
 
     if output_path.exists():
         return output_path
 
-    # Se devuelve la ubicación esperada en uploads/ para permitir
-    # que la tool responda con ImageNotFoundError de forma consistente.
+    # Compatibilidad con imágenes adjuntadas
+    # directamente desde LangSmith Chat.
+    upload_path = (
+        UPLOADS_DIR
+        / image_id
+    ).resolve()
+
+    uploads_root = (
+        UPLOADS_DIR.resolve()
+    )
+
+    if (
+        uploads_root
+        not in upload_path.parents
+    ):
+        raise ValueError(
+            "Ruta no permitida para uploads/."
+        )
+
+    if upload_path.exists():
+        return upload_path
+
+    # Si existe workspace, esta es la ruta que
+    # conceptualmente debería contener la imagen.
+    if workspace_dir.strip():
+        return (
+            resolve_workspace_directory(
+                workspace_dir
+            )
+            / image_id
+        ).resolve()
+
     return upload_path
 
 
@@ -131,10 +202,10 @@ def build_output_image_id(
     )
 
 
-def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
+def inspeccionar_imagen(image_id: str,workspace_dir: str = "") -> dict[str, Any]:
     """Obtiene dimensiones, formato, modo, tamaño y SHA-256 de una imagen."""
     try:
-        image_path = get_safe_image_path(image_id)
+        image_path = get_safe_image_path(image_id,workspace_dir)
 
         if not image_path.exists():
             return {
@@ -184,10 +255,10 @@ def inspeccionar_imagen(image_id: str) -> dict[str, Any]:
         }
 
 
-def analizar_imagen(image_id: str) -> dict[str, Any]:
+def analizar_imagen(image_id: str,workspace_dir: str = "") -> dict[str, Any]:
     """Obtiene estadísticas básicas de intensidad y canales RGB."""
     try:
-        image_path = get_safe_image_path(image_id)
+        image_path = get_safe_image_path(image_id,workspace_dir)
 
         if not image_path.exists():
             return {
@@ -248,6 +319,7 @@ def analizar_imagen(image_id: str) -> dict[str, Any]:
 def rotar_imagen(
     image_id: str,
     rotation_degrees: int = 90,
+    workspace_dir: str = "",
 ) -> dict[str, Any]:
     """
     Rota una imagen y guarda una nueva copia en outputs/.
@@ -255,7 +327,7 @@ def rotar_imagen(
     Los grados positivos se interpretan en sentido horario.
     """
     try:
-        image_path = get_safe_image_path(image_id)
+        image_path = get_safe_image_path(image_id,workspace_dir)
 
         if not image_path.exists():
             return {
@@ -328,12 +400,12 @@ def rotar_imagen(
         }
 
 
-def convertir_blanco_negro(image_id: str) -> dict[str, Any]:
+def convertir_blanco_negro(image_id: str, workspace_dir: str = "") -> dict[str, Any]:
     """
     Convierte una imagen a escala de grises y guarda el resultado en outputs/.
     """
     try:
-        image_path = get_safe_image_path(image_id)
+        image_path = get_safe_image_path(image_id, workspace_dir)
 
         if not image_path.exists():
             return {

@@ -1,99 +1,186 @@
-# Arquitectura del agente LangGraph
+# Arquitectura del sistema agéntico
 
-Este documento describe la organización interna del agente ReAct implementado con LangGraph.
+El sistema implementa un agente ReAct con LangGraph para analizar y
+transformar imágenes. LangGraph conserva el estado y decide el flujo; el
+servidor MCP publica las herramientas de dominio y ejecuta sus operaciones.
 
-## Flujo del grafo
+## Arquitectura de componentes
 
-```text
-START
-  |
-  v
-prepare_turn
-  |
-  v
-reason_action
-  |
-  v
-validate
-  |\
-  | \ finished
-  |  \
-  v   v
-act_observe   final_answer
-  |               |
-  |               v
-  +---------->   END
-  |
-  +----> reason_action
+### Versión simplificada: componentes básicos
+
+```mermaid
+flowchart LR
+    Usuario["Usuario"] --> Agente["Agente<br/>LangGraph"]
+    Agente <-->|"consulta y respuesta"| LLM["Modelo de lenguaje<br/>OpenAI"]
+    Agente -->|"solicita herramienta"| MCP["Servidor MCP"]
+    MCP --> Herramientas["Herramientas<br/>de imágenes y YOLO"]
+    Herramientas <--> Archivos[("Imágenes<br/>y resultados")]
+    Agente -->|"respuesta final"| Usuario
+```
+
+### Versión detallada
+
+```mermaid
+flowchart LR
+    subgraph Entrada["Clientes y entrada"]
+        Usuario["Usuario"]
+        Studio["LangSmith Studio / Chat"]
+        Python["Cliente Python"]
+        API["Servidor API LangGraph<br/>langgraph dev"]
+        Usuario --> Studio
+        Studio --> API
+        Python --> Grafo
+    end
+
+    subgraph Orquestacion["Orquestación — LangGraph"]
+        Grafo["Grafo ReAct"]
+        Preparar["prepare_turn<br/>extrae texto e imagen"]
+        Razonar["reason_action<br/>propone acción estructurada"]
+        Validar["validate<br/>valida y normaliza"]
+        Ejecutar["act_observe<br/>invoca herramienta y registra resultado"]
+        Responder["final_answer<br/>genera respuesta"]
+        Estado[("LangGraphState<br/>messages, history, image_id,<br/>workspace y métricas")]
+
+        Grafo --> Preparar --> Razonar --> Validar
+        Validar -->|herramienta válida| Ejecutar
+        Validar -->|finalizar o sin herramienta| Responder
+        Ejecutar -->|iterar, hasta MAX_STEPS| Razonar
+        Ejecutar -->|límite o fin| Responder
+        Preparar <--> Estado
+        Razonar <--> Estado
+        Validar <--> Estado
+        Ejecutar <--> Estado
+        Responder <--> Estado
+    end
+
+    API --> Grafo
+
+    subgraph Modelos["Servicios de modelos"]
+        LLM["OpenAI Responses API<br/>modelo configurado"]
+        YOLO["YOLO / Ultralytics<br/>pesos weights/best.pt"]
+    end
+    Razonar <-->|acción JSON con schema| LLM
+    Responder <-->|redacción de respuesta| LLM
+
+    subgraph MCP["Servidor MCP — HTTP stateless"]
+        ClienteMCP["app.mcp_client<br/>MCP sobre Streamable HTTP"]
+        ServidorMCP["MCPServer<br/>registro y despacho de tools"]
+        Herramientas["Herramientas de dominio"]
+        ClienteMCP <-->|list_tools / call_tool| ServidorMCP
+        ServidorMCP --> Herramientas
+        Herramientas -->|detección| YOLO
+    end
+    Ejecutar --> ClienteMCP
+
+    subgraph Recursos["Recursos locales"]
+        Uploads[("uploads/<br/>imágenes recibidas")]
+        Workspace[("Workspace<br/>imágenes del usuario")]
+        Resultados[("Salidas y detecciones<br/>imágenes derivadas")]
+    end
+    Preparar --> Uploads
+    Herramientas <--> Workspace
+    Herramientas --> Resultados
+
+    Observabilidad["LangSmith tracing<br/>y métricas por turno"]
+    API -. trazas .-> Observabilidad
+    Estado -. uso, latencias e iteraciones .-> Observabilidad
+```
+
+### Componentes y responsabilidades
+
+- **Clientes y API:** LangSmith Studio entrega mensajes al servidor de
+  desarrollo de LangGraph. También es posible invocar el mismo grafo desde
+  Python. Los mensajes pueden incluir imágenes, que se guardan localmente y
+  se representan en el estado mediante `current_image_id`.
+- **Orquestación:** el grafo administra los nodos y las transiciones ReAct. El
+  estado separa el historial conversacional (`messages`) de la traza de
+  acciones y observaciones del turno (`history`).
+- **LLM:** OpenAI produce una acción estructurada conforme a `ACTION_SCHEMA`
+  y, al final, redacta la respuesta para el usuario.
+- **Validación:** `validate` comprueba la acción propuesta antes de permitir
+  que llegue a una herramienta; también aplica las reglas de control del
+  agente y de las imágenes.
+- **Integración MCP:** el agente se comunica con un servidor MCP mediante
+  Streamable HTTP. El servidor es stateless: el agente transmite explícitamente
+  el workspace y los identificadores de imagen en cada llamada.
+- **Herramientas y recursos:** MCP registra operaciones de workspace
+  (configurar directorio y listar imágenes), procesamiento de imagen
+  (inspección, análisis, rotación y escala de grises) y detección de parásitos
+  con YOLO. Las operaciones leen imágenes y pueden generar archivos de salida.
+- **Observabilidad:** el estado acumula iteraciones, llamadas al modelo,
+  tiempos, tokens y resultados de herramientas; LangSmith puede registrar
+  trazas cuando está configurado.
+
+## Flujo del grafo ReAct
+
+```mermaid
+flowchart TD
+    Inicio([START]) --> Preparar["prepare_turn"]
+    Preparar --> Razonar["reason_action"]
+    Razonar --> Validar["validate"]
+    Validar -->|acción válida y ejecutable| Actuar["act_observe"]
+    Validar -->|finalizar, responder sin herramienta<br/>o validación fallida| Final["final_answer"]
+    Actuar -->|continuar y no excede MAX_STEPS| Razonar
+    Actuar -->|terminar o alcanzar MAX_STEPS| Final
+    Final --> Fin([END])
 ```
 
 ## Responsabilidad de cada nodo
 
-### prepare_turn
+### `prepare_turn`
 
 Adapta la entrada de LangSmith Chat al estado interno del agente.
 
 - Extrae el texto del último `HumanMessage`.
-- Guarda una imagen adjunta dentro de `uploads/` cuando corresponda.
-- Mantiene `current_image_id` entre turnos.
-- Reinicia la traza y las métricas del turno ReAct.
+- Guarda una imagen adjunta en `uploads/` cuando corresponde.
+- Mantiene `current_image_id` si el turno no incluye una imagen nueva.
+- Reinicia la traza y las métricas ReAct del turno.
 
-### reason_action
+### `reason_action`
 
-Implementa las fases **Reason + Action**.
+Implementa **Reason + Action**.
 
-- Construye el prompt con la solicitud, imagen actual e historial.
-- Consulta al LLM.
-- Exige una salida estructurada mediante `ACTION_SCHEMA`.
-- Guarda la acción propuesta en el estado.
+- Construye el prompt con la solicitud, la imagen actual y el historial.
+- Consulta al LLM con un esquema JSON estricto.
+- Valida la salida con `AgentAction` y guarda la acción propuesta.
 - No ejecuta herramientas.
 
-### validate
+### `validate`
 
-Es la barrera entre el LLM y las herramientas.
+Es la barrera entre la salida del LLM y las herramientas.
 
-- Valida `AgentAction` con Pydantic.
+- Valida y normaliza `AgentAction`.
 - Procesa `finalizar` y `responder_sin_herramienta`.
-- Valida `image_id`.
-- Bloquea rutas arbitrarias.
-- Normaliza la rotación cuando no se especifican grados.
+- Comprueba los parámetros de imagen y workspace.
+- Impide ejecutar una acción que no cumpla el contrato esperado.
 
-### act_observe
+### `act_observe`
 
 Implementa **Act + Observe**.
 
 - Controla repeticiones solicitadas.
-- Ejecuta la herramienta seleccionada.
+- Traduce `AgentAction` a argumentos MCP y ejecuta la herramienta.
 - Guarda la observación en `history`.
-- Actualiza `current_image_id` cuando existe `output_image_id`.
-- Elimina resultados intermedios del turno cuando ya no son necesarios.
+- Actualiza `current_image_id` cuando la herramienta devuelve
+  `output_image_id`.
 
-### final_answer
+### `final_answer`
 
-Cierra el turno.
+Cierra el turno generando una respuesta a partir de la solicitud y la traza
+ReAct, y acumula las métricas de la llamada final.
 
-- Construye el prompt final usando la traza ReAct.
-- Consulta al LLM para redactar la respuesta.
-- Añade un `AIMessage` a `messages` para LangSmith Chat.
-- Conserva métricas de la llamada final.
+## Estado y routing
 
-## Routing
+`LangGraphState` extiende `MessagesState` y mantiene dos memorias:
 
-Los routers no son nodos y no modifican el estado.
+- `messages`: conversación entre turnos.
+- `history`: acciones y observaciones del turno actual.
 
-- `route_after_validation`: envía a `act_observe` o `final_answer`.
-- `route_after_observe`: vuelve a `reason_action` o termina por `MAX_STEPS`.
+Los routers no son nodos ni ejecutan herramientas:
 
-## Estado
-
-`LangGraphState` extiende `MessagesState`.
-
-Se distinguen dos memorias:
-
-- `messages`: conversación persistente.
-- `history`: traza ReAct del turno actual.
-
-Esta separación evita que una transformación ejecutada en un turno anterior sea contada como repetición del turno actual.
+- `route_after_validation` envía a `act_observe` o `final_answer`.
+- `route_after_observe` vuelve a `reason_action` o termina al alcanzar
+  `MAX_STEPS`.
 
 ## Organización de módulos
 
@@ -104,15 +191,21 @@ app/
 ├── langgraph_nodes.py       # Nodos del grafo
 ├── langgraph_routing.py     # Aristas condicionales
 ├── langgraph_chat.py        # Adaptador de LangSmith Chat
-├── langgraph_prompts.py     # Construcción/carga de prompts
-├── langgraph_tools.py       # Dispatch y helpers de tools
-├── langgraph_config.py      # Constantes y rutas
-├── agent_contracts.py       # AgentAction y ACTION_SCHEMA
-├── llm_client.py            # Cliente del modelo
+├── langgraph_prompts.py     # Construcción y carga de prompts
+├── langgraph_tools.py       # Dispatch de acciones al cliente MCP
+├── llm_client.py            # Cliente de OpenAI
+├── mcp_client.py            # Cliente MCP sobre HTTP
+├── mcp_server.py            # Servidor y registro de herramientas
+├── mcp_registry.py          # Catálogo de herramientas MCP
 └── tools/
-    └── image_tools.py       # Herramientas de imagen
+    ├── workspace_tools.py   # Validación y listado del workspace
+    ├── image_tools.py       # Inspección y transformaciones
+    └── detection_tools.py   # Detección mediante YOLO
 ```
 
 ## Principio de diseño
 
-LangGraph se utiliza como **orquestador**. El framework controla estado, nodos y transiciones, mientras que la decisión de la siguiente acción continúa siendo realizada por el LLM y validada por código Python antes de ejecutar cualquier herramienta.
+LangGraph es el **orquestador**: controla el estado, el ciclo de decisión y las
+transiciones. El LLM propone acciones, pero no las ejecuta directamente. El
+código Python valida cada propuesta y el servidor MCP proporciona una
+frontera desacoplada para descubrir y ejecutar herramientas.

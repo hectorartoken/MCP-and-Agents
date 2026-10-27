@@ -17,6 +17,7 @@ TRANSFORMATION_TOOLS = {
 
 async def execute_mcp_action(
     action: AgentAction,
+    workspace_dir: str = "",
 ) -> dict[str, Any]:
     """
     Ejecuta una AgentAction mediante el
@@ -28,10 +29,9 @@ async def execute_mcp_action(
     la herramienta correspondiente.
     """
 
-    arguments = (
-        build_mcp_arguments(
-            action
-        )
+    arguments = build_mcp_arguments(
+        action,
+        workspace_dir,
     )
 
     return await call_tool(
@@ -41,25 +41,47 @@ async def execute_mcp_action(
 
 def build_mcp_arguments(
     action: AgentAction,
+    workspace_dir: str = "",
 ) -> dict[str, Any]:
     """
-    Traduce el contrato interno AgentAction
-    a los argumentos requeridos por una
-    herramienta MCP.
+    Traduce AgentAction al contrato MCP.
 
-    Esta función constituye la frontera entre
-    el agente y el protocolo MCP.
+    El workspace se transmite explícitamente
+    para que el servidor MCP permanezca stateless.
     """
+
+    if (
+        action.tool_name
+        == "configurar_directorio_imagenes"
+    ):
+        return {
+            "directory_path": (
+                action.directory_path
+            ),
+        }
+
+    if (
+        action.tool_name
+        == "listar_imagenes"
+    ):
+        return {
+            "workspace_dir": (
+                workspace_dir
+            ),
+        }
 
     if action.tool_name in {
         "inspeccionar_imagen",
         "analizar_imagen",
         "convertir_blanco_negro",
+        "detectar_parasitos",
     }:
-
         return {
             "image_id": (
                 action.image_id
+            ),
+            "workspace_dir": (
+                workspace_dir
             ),
         }
 
@@ -67,14 +89,15 @@ def build_mcp_arguments(
         action.tool_name
         == "rotar_imagen"
     ):
-
         return {
             "image_id": (
                 action.image_id
             ),
-
             "rotation_degrees": (
                 action.rotation_degrees
+            ),
+            "workspace_dir": (
+                workspace_dir
             ),
         }
 

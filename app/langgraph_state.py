@@ -17,6 +17,7 @@ class LangGraphInput(MessagesState):
     """
 
     current_image_id: NotRequired[str]
+    workspace_dir: NotRequired[str]
 
 
 class LangGraphState(MessagesState):
@@ -32,6 +33,7 @@ class LangGraphState(MessagesState):
     # Solicitud del turno.
     user_input: str
     current_image_id: str
+    workspace_dir: str
 
     # Ciclo ReAct.
     iteration: int
