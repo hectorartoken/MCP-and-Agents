@@ -13,7 +13,6 @@ uploads/
 # Resultados generados
 outputs/
 
-tests/
 evaluation/
 weights/
 docs/
@@ -22,3 +21,7 @@ docs/
 *.pt
 *.onnx
 *.engine
+
+# Interfaz web
+frontend/node_modules/
+frontend/dist/
