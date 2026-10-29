@@ -2,6 +2,14 @@
 
 Este proyecto utiliza **LangGraph** para implementar un agente basado en estados y nodos, y **LangSmith Studio** para visualizar, depurar y analizar la ejecución del grafo.
 
+## Organización de `app`
+
+- `app/agent/`: grafo LangGraph, nodos, estado, prompts, cliente LLM y coordinación de herramientas.
+- `app/mcp/`: servidor MCP, registro de herramientas, configuración y cliente MCP usado por el agente.
+- `app/tools/`: implementaciones de las herramientas de imágenes, workspace y detección; `yolo_config.py` contiene la configuración de YOLO.
+
+Los puntos de entrada `app.langgraph_agent` y `app.mcp_server` se conservan para compatibilidad. El grafo configurado en `langgraph.json` apunta al paquete `app.agent`.
+
 La ejecución local se realiza mediante:
 
 ```bash
@@ -138,7 +146,7 @@ Ejemplo:
     "."
   ],
   "graphs": {
-    "tesis_langgraph_agent": "./app/langgraph_agent.py:langgraph_agent"
+    "tesis_langgraph_agent": "./app/agent/langgraph_agent.py:langgraph_agent"
   },
   "env": ".env"
 }
@@ -153,7 +161,7 @@ La configuración indica a LangGraph:
 La expresión:
 
 ```text
-./app/langgraph_agent.py:langgraph_agent
+./app/agent/langgraph_agent.py:langgraph_agent
 ```
 
 significa:
@@ -167,7 +175,7 @@ objeto de grafo exportado
 Por ejemplo, dentro de:
 
 ```text
-app/langgraph_agent.py
+app/agent/langgraph_agent.py
 ```
 
 debe existir algo similar a:
@@ -240,7 +248,7 @@ El grafo también puede ejecutarse directamente desde Python.
 Por ejemplo:
 
 ```python
-from app.langgraph_agent import run_langgraph_agent
+from app.agent.langgraph_agent import run_langgraph_agent
 
 
 result = run_langgraph_agent(
@@ -277,6 +285,23 @@ presionar:
 Ctrl + C
 ```
 
+## 9. Interfaz web React
+
+La carpeta `frontend/` contiene una interfaz web para utilizar el agente.
+Requiere Node.js 18 o superior. Con el servidor LangGraph iniciado, abre otra
+terminal y ejecuta:
+
+```powershell
+cd frontend
+npm install
+Copy-Item .env.example .env
+npm run dev
+```
+
+Abre la URL que muestra Vite. La interfaz permite conversar con el agente,
+adjuntar imágenes y configurar la URL del API, el asistente y el workspace.
+Consulta [frontend/README.md](frontend/README.md) para más información.
+
 ---
 
 ## Comandos principales
@@ -308,7 +333,7 @@ uv run langgraph --help
 Comprobar grafo:
 
 ```bash
-uv run python -c "from app.langgraph_agent import langgraph_agent; print('Graph import OK')"
+uv run python -c "from app.agent.langgraph_agent import langgraph_agent; print('Graph import OK')"
 ```
 
 Ejecutar servidor y Studio:

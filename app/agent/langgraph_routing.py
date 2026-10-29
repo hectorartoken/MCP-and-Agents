@@ -6,8 +6,8 @@ seleccionan la siguiente arista a partir del estado actual.
 
 from typing import Literal
 
-from app.langgraph_config import MAX_STEPS
-from app.langgraph_state import LangGraphState
+from app.agent.langgraph_config import MAX_STEPS
+from app.agent.langgraph_state import LangGraphState
 
 
 def route_after_validation(

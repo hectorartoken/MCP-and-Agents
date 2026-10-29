@@ -10,12 +10,12 @@ servidor MCP publica las herramientas de dominio y ejecuta sus operaciones.
 
 ```mermaid
 flowchart LR
-    Usuario["Usuario"] --> Agente["Agente<br/>LangGraph"]
-    Agente <-->|"consulta y respuesta"| LLM["Modelo de lenguaje<br/>OpenAI"]
-    Agente -->|"solicita herramienta"| MCP["Servidor MCP"]
-    MCP --> Herramientas["Herramientas<br/>de imágenes y YOLO"]
-    Herramientas <--> Archivos[("Imágenes<br/>y resultados")]
-    Agente -->|"respuesta final"| Usuario
+    Usuario["Usuario"] --> Interfaz["Interfaz web<br/>React"]
+    Interfaz <-->|"mensajes y respuestas<br/>vía API LangGraph"| Agente["Agente AI<br/>LangGraph"]
+    Agente <-->|"consulta / respuesta"| LLM["Modelo de lenguaje<br/>OpenAI"]
+    Agente -->|"usa herramientas"| MCP["Servidor MCP"]
+    MCP --> Tools["Herramientas<br/>imágenes y YOLO"]
+    Tools <-->|"lee / guarda"| Archivos[("Imágenes y resultados")]
 ```
 
 ### Versión detallada
@@ -63,7 +63,7 @@ flowchart LR
     Responder <-->|redacción de respuesta| LLM
 
     subgraph MCP["Servidor MCP — HTTP stateless"]
-        ClienteMCP["app.mcp_client<br/>MCP sobre Streamable HTTP"]
+        ClienteMCP["app.mcp.client<br/>MCP sobre Streamable HTTP"]
         ServidorMCP["MCPServer<br/>registro y despacho de tools"]
         Herramientas["Herramientas de dominio"]
         ClienteMCP <-->|list_tools / call_tool| ServidorMCP
@@ -186,21 +186,27 @@ Los routers no son nodos ni ejecutan herramientas:
 
 ```text
 app/
-├── langgraph_agent.py       # Topología y ejecución del StateGraph
-├── langgraph_state.py       # Esquemas de estado e input
-├── langgraph_nodes.py       # Nodos del grafo
-├── langgraph_routing.py     # Aristas condicionales
-├── langgraph_chat.py        # Adaptador de LangSmith Chat
-├── langgraph_prompts.py     # Construcción y carga de prompts
-├── langgraph_tools.py       # Dispatch de acciones al cliente MCP
-├── llm_client.py            # Cliente de OpenAI
-├── mcp_client.py            # Cliente MCP sobre HTTP
-├── mcp_server.py            # Servidor y registro de herramientas
-├── mcp_registry.py          # Catálogo de herramientas MCP
+├── agent/                   # Agente AI y orquestación LangGraph
+│   ├── langgraph_agent.py   # Construcción y ejecución del grafo
+│   ├── langgraph_state.py   # Estado e input del agente
+│   ├── langgraph_nodes.py   # Nodos ReAct
+│   ├── langgraph_routing.py # Rutas condicionales
+│   ├── langgraph_chat.py    # Adaptación de mensajes e imágenes
+│   ├── langgraph_prompts.py # Prompts del agente
+│   ├── langgraph_tools.py   # Acciones y seguimiento de tools
+│   ├── llm_client.py        # Cliente de OpenAI
+│   ├── agent_contracts.py   # Esquema de acciones
+│   └── agent_logger.py      # Trazas y métricas locales
+├── mcp/                     # Comunicación y servidor MCP
+│   ├── client.py            # Cliente MCP usado por el agente
+│   ├── server.py            # Inicialización del servidor
+│   ├── registry.py          # Registro de herramientas públicas
+│   └── config.py            # Host, puerto y URL
 └── tools/
     ├── workspace_tools.py   # Validación y listado del workspace
     ├── image_tools.py       # Inspección y transformaciones
-    └── detection_tools.py   # Detección mediante YOLO
+    ├── detection_tools.py   # Detección mediante YOLO
+    └── yolo_config.py       # Configuración del modelo YOLO
 ```
 
 ## Principio de diseño

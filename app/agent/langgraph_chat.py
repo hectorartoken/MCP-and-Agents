@@ -12,7 +12,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage
 
-from app.langgraph_state import LangGraphState
+from app.agent.langgraph_state import LangGraphState
 from app.tools.image_tools import save_chat_image
 
 

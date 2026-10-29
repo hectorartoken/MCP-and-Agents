@@ -13,7 +13,7 @@ from typing import Any
 import mcp.types as types
 from mcp import Client
 
-from app.mcp_config import (
+from app.mcp.config import (
     MCP_SERVER_URL,
 )
 

@@ -10,10 +10,10 @@ from typing import Any
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from app.agent_logger import extract_usage
+from app.agent.agent_logger import extract_usage
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_PATH = PROJECT_ROOT / ".env"
 
 load_dotenv(ENV_PATH, override=True)

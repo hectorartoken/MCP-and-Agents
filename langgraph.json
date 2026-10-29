@@ -4,7 +4,7 @@
     ],
     "graphs": {
         "tesis_langgraph_agent": {
-            "path": "./app/langgraph_agent.py:langgraph_agent",
+            "path": "./app/agent/langgraph_agent.py:langgraph_agent",
             "description": "Agente ReAct para la orquestación de herramientas de procesamiento de imágenes."
         }
     },

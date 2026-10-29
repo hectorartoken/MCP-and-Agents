@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from app.langgraph_config import PROMPTS_DIR
-from app.langgraph_state import LangGraphState
+from app.agent.langgraph_config import PROMPTS_DIR
+from app.agent.langgraph_state import LangGraphState
 
 
 def load_prompt(filename: str) -> str:

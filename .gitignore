@@ -16,9 +16,12 @@ outputs/
 tests/
 evaluation/
 weights/
-docs/
 
 # Pesos de modelos
 *.pt
 *.onnx
 *.engine
+
+# Interfaz React
+frontend/node_modules/
+frontend/dist/

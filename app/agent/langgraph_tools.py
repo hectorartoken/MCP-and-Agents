@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.agent_contracts import AgentAction
-from app.mcp_client import (
+from app.agent.agent_contracts import AgentAction
+from app.mcp.client import (
     call_tool,
 )
 

@@ -23,7 +23,7 @@ from app.tools.workspace_tools import (
     resolve_workspace_directory,
 )
 
-from app.yolo_config import (
+from app.tools.yolo_config import (
     YOLO_DEFAULT_CONFIDENCE,
     YOLO_IMAGE_SIZE,
     YOLO_WEIGHTS_PATH,

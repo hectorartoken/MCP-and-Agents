@@ -19,24 +19,24 @@ from langchain_core.messages import AIMessage
 from langgraph.types import Overwrite
 from pydantic import ValidationError
 
-from app.agent_contracts import ACTION_SCHEMA, AgentAction
-from app.langgraph_chat import extract_chat_input
-from app.langgraph_config import MAX_STEPS
-from app.langgraph_prompts import (
+from app.agent.agent_contracts import ACTION_SCHEMA, AgentAction
+from app.agent.langgraph_chat import extract_chat_input
+from app.agent.langgraph_config import MAX_STEPS
+from app.agent.langgraph_prompts import (
     build_action_prompt,
     build_final_answer_prompt,
     load_prompt,
 )
-from app.langgraph_state import LangGraphState
+from app.agent.langgraph_state import LangGraphState
 
-from app.langgraph_tools import (
+from app.agent.langgraph_tools import (
     TRANSFORMATION_TOOLS,
     count_successful_transformations,
     execute_mcp_action,
     was_generated_in_current_run,
 )
 
-from app.llm_client import LLMClient
+from app.agent.llm_client import LLMClient
 from app.tools.image_tools import delete_output_image
 
 
